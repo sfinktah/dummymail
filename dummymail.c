@@ -12,12 +12,14 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <pthread.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <signal.h>
 
 #include <pth.h>
 #include "conf.h"
-#include "socket.h"
+#include "smtp_session.h"
 #include "smtp.h"
 #include "smtp_transport.h"
 #include "deliver_message.h"
@@ -27,34 +29,11 @@
 
 #define GREETING "220 mail Service Ready\r\n"
 #define BUSY "421 Too many connections, please try again later\r\n"
-#define DEBUG
-// #define MEGADEBUG
-// #define MEGAMEGADEBUG
-#define SMTP_PORT 25
-#define GENERIC_PORT SMTP_PORT
-#define GENERIC_HANDLER smtpd_handler
-#define GENERIC_HANDLER_NAME "smtpd_handler"
-
-#define GENERIC_HOST "mail.spamtrak.org"
-// #ifndef GENERIC_HOST
-//   #define GENERIC_HOST INADDR_ANY 
-// #endif
-
 #define MAX_THREADS FD_SETSIZE 
 #define MAX_LINE 4096
 #define TIMEOUT 300 /* seconds */
-#define MAX_MESSAGE_SIZE (1 * 1024 * 1024)
-
-void *generic_accept(void *_arg);
-
-
-
-FILE *flog = NULL;
-pth_mutex_t mutex = PTH_MUTEX_INIT;
-int threads = 0;
-int messages = 0;
-int connections = 0;
-time_t start_time;
+static int threads;
+static uint64_t messages, connections;
 
 int basic_init()
 {
@@ -75,8 +54,6 @@ int basic_init()
 	getrlimit(RLIMIT_NOFILE, &rlim);
 	printf("Now set to %i/%i\n", (int)(rlim.rlim_max), (int)rlim.rlim_cur);
 
-	start_time = time(NULL);
-
 #ifdef RBL
 	printf("Resolving barracudanetworks...\n");
 	rbl_init(NULL);                                                                                                                                                                                                                                    
@@ -92,27 +69,16 @@ static void *smtpd_handler(void *_arg)
 	struct smtp_state state = {0};
 	char caLine[MAX_LINE];
 	struct smtp_reader reader = {0};
-	int fd = (int)((long)_arg);
-	int len = sizeof(struct sockaddr_in);
-	struct sockaddr_in peer;
-
-	threads ++;
-
-	if (getpeername(fd, (struct sockaddr *)&peer, &len) == 0) {
-		state.szRemoteIp = strdup(inet_ntoa(peer.sin_addr));
-#ifdef MEGADEBUG
-		printf("[%s] Connection Received\n", inet_ntoa(peer.sin_addr));
-#endif
-
-	} else {
-		/* Unlikely this setion will ever be reached */
-
+	int fd = (int)(intptr_t)_arg;
+	char remote[NI_MAXHOST];
+	threads++;
+	if (smtp_peer_address(fd, remote, sizeof(remote)) != 0) {
 		close(fd);
-		threads --;
+		threads--;
 		return NULL;
 	}
-
-	connections ++;
+	state.szRemoteIp = remote;
+	connections++;
 
 	getloadavg(load, 10);
 	if (load[1] > 5) {
@@ -125,7 +91,7 @@ static void *smtpd_handler(void *_arg)
 
 	printf("Connection Received: %16s %d\n", state.szRemoteIp, state.nRblResult);
 #ifdef RBL
-	state.nRblResult = rbl_check_ip(state.szRemoteIp);
+	state.nRblResult = rbl_check_ip(remote);
 	printf("RBL says: %i\n", state.nRblResult);
 #endif
 
@@ -169,7 +135,6 @@ done:
 #endif
 
 	smtp_reset_message(&state);
-	free((void *)state.szRemoteIp);
 
 
 	close(fd);
@@ -178,292 +143,171 @@ done:
 }
 
 
-int resolveAddressAndBind(const char *host, int *s, int iptype) {
-	struct addrinfo hints, *res, *p;
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_UNSPEC;     // Allow IPv4 or IPv6
-	hints.ai_socktype = SOCK_STREAM; // Use TCP
-	hints.ai_flags = AI_PASSIVE;     // For binding
+struct listener {
+	int fd;
+	struct listener *next;
+};
 
-	int bind_count = 0;
-	int status = getaddrinfo(host, NULL, &hints, &res);
-	if (status != 0) {
-		fprintf(stderr, "getaddrinfo error: %s: %s (IPv%i)\n", gai_strerror(status), host, iptype);
-		return 1;
+static int bind_listener(const struct Address *address, void *context)
+{
+	struct listener **listeners = context;
+	char service[6];
+	snprintf(service, sizeof(service), "%u", (unsigned)address->port);
+	const struct addrinfo hints = {
+		.ai_family = strchr(address->ip, ':') ? AF_INET6 : AF_INET,
+		.ai_socktype = SOCK_STREAM,
+		.ai_flags = AI_NUMERICSERV
+	};
+	struct addrinfo *resolved;
+	int error = getaddrinfo(address->ip, service, &hints, &resolved);
+	if (error != 0) {
+		fprintf(stderr, "%s:%s: %s\n", address->ip, service, gai_strerror(error));
+		errno = EADDRNOTAVAIL;
+		return -1;
 	}
 
-	// Iterate over the address results
-	for (p = res; p != NULL; p = p->ai_next) {
-		char ipString[INET6_ADDRSTRLEN];
-		void *addr;
-
-		if (iptype == 4 && p->ai_family == AF_INET) {
-			struct sockaddr_in *ipv4 = (struct sockaddr_in *)p->ai_addr;
-
-			*s = socket(AF_INET, SOCK_STREAM, 0);
-			if (*s == -1) {
-				perror("socket (IPv4)");
-				continue;
-			}
-
-			// Enable socket reuse
-			int reuse = 1;
-			if (setsockopt(*s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
-				perror("setsockopt (IPv4)");
-				close(*s);
-				continue;
-			}
-
-			((struct sockaddr_in *)p->ai_addr)->sin_port = htons(GENERIC_PORT);
-
-			addr = &(ipv4->sin_addr);
-
-			inet_ntop(p->ai_family, addr, ipString, sizeof(ipString));
-			printf("Resolved IP address: %s\n", ipString);
-
-			if (bind(*s, p->ai_addr, p->ai_addrlen) == -1) {
-				perror("bind (IPv4)");
-				close(*s);
-				continue;
-			}
-			++bind_count;
-		} else if (iptype == 6 && p->ai_family == AF_INET6) {
-			struct sockaddr_in6 *ipv6 = (struct sockaddr_in6 *)p->ai_addr;
-
-			*s = socket(AF_INET6, SOCK_STREAM, 0);
-			if (*s == -1) {
-				perror("socket (IPv6)");
-				continue;
-			}
-
-			// Enable socket reuse
-			int reuse = 1;
-			if (setsockopt(*s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == -1) {
-				perror("setsockopt (IPv6)");
-				close(*s);
-				continue;
-			}
-
-			((struct sockaddr_in6 *)p->ai_addr)->sin6_port = htons(GENERIC_PORT);
-
-			addr = &(ipv6->sin6_addr);
-
-			inet_ntop(p->ai_family, addr, ipString, sizeof(ipString));
-			printf("Resolved IP address: %s\n", ipString);
-
-			if (bind(*s, p->ai_addr, p->ai_addrlen) == -1) {
-				perror("bind (IPv6)");
-				close(*s);
-				continue;
-			}
-			++bind_count;
-		}
+	int fd = -1;
+	int one = 1;
+	for (const struct addrinfo *ip = resolved; ip; ip = ip->ai_next) {
+		fd = socket(ip->ai_family, SOCK_STREAM | SOCK_CLOEXEC, ip->ai_protocol);
+		if (fd < 0)
+			continue;
+		if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
+		    (ip->ai_family != AF_INET6 ||
+		     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0) &&
+		    bind(fd, ip->ai_addr, ip->ai_addrlen) == 0)
+			break;
+		close(fd);
+		fd = -1;
 	}
-
-	freeaddrinfo(res);
-	return bind_count;
+	freeaddrinfo(resolved);
+	if (fd < 0) {
+		fprintf(stderr, "Could not bind %s:%s\n", address->ip, service);
+		return -1;
+	}
+	struct listener *listener = malloc(sizeof(*listener));
+	if (!listener) {
+		close(fd);
+		return -1;
+	}
+	*listener = (struct listener){.fd = fd, .next = *listeners};
+	*listeners = listener;
+	return 0;
 }
 
-
-
-
-void *generic_accept(void *_arg)
+static void close_listeners(struct listener *list)
 {
-	pth_attr_t attr;
-	struct sockaddr chosenAddr;
-	struct protoent *pe;
-	int peer_len;
-	int i;
-	int sa;
-	int period;
-	int port;
-	int one = 1;
-	int t1, t2;
-	pth_t tret;
-	int sw;
-	struct sockaddr_in peer_addr;
-	// ---
-	int iptype;
-	struct Address addr;
-
-	memcpy(&addr, _arg, sizeof(struct Address));
-
-	if (strchr(addr.ip, ':') != NULL) {
-		// IPv6 address
-		// Handle IPv6 logic here
-		iptype = 6;
-	} else {
-		// IPv4 address
-		// Handle IPv4 logic here
-		iptype = 4;
+	while (list) {
+		struct listener *next = list->next;
+		close(list->fd);
+		free(list);
+		list = next;
 	}
+}
 
-	// ::/0
-	// 0.0.0.0
-	if (resolveAddressAndBind(addr.ip, &sa, iptype) == 0) {
-		/*fprintf(stderr, "Failed to resolve addresses %s\n", addr.ip);*/
+static void *generic_accept(void *argument)
+{
+	int listener = (int)(intptr_t)argument;
+	pth_attr_t attr = pth_attr_new();
+	if (!attr)
 		return NULL;
-	}
-
-	if (iptype == 4 && listen(sa, 10) == -1) {
-		perror("listen (IPv4)");
-		close(sa);
-		return NULL;
-	}
-
-	if (iptype == 6 && listen(sa, 10) == -1) {
-		perror("listen (IPv6)");
-		close(sa);
-		return NULL;
-	}
-
-	// ---
-
-	/*pe = getprotobyname("tcp");*/
-
-	/*sa = socket(AF_INET, SOCK_STREAM, pe->p_proto);*/
-	/*if (sa == -1) {*/
-	/*perror("socket()");*/
-	/*return NULL;*/
-	/*}*/
-
-	/*if (setsockopt(sa, SOL_SOCKET, SO_REUSEADDR, (void *)&one, sizeof(one)) == -1)*/
-	/*{*/
-	/*perror("setsockopt()");*/
-	/*return NULL;*/
-	/*}*/
-
-	/*#ifndef GENERIC_HOST*/
-	/*((struct sockaddr_in *)chosenAddr)->sin_family = AF_INET;*/
-	/*((struct sockaddr_in *)chosenAddr)->sin_addr.s_addr = INADDR_ANY;*/
-	/*#else*/
-	/*#endif*/
-
-
-
-	// ---
-	/*printf("binding to port %d\n", GENERIC_PORT);*/
-	/*if (bind(sa, chosenAddr, sizeof(struct sockaddr)) == -1)*/
-	/*{*/
-	/*perror("bind()");*/
-	/*close(sa);*/
-	/*return NULL;*/
-	/*}*/
-
-	if (0) {
-		FILE *fw;
-		fw = fopen("/var/spool/mail/__test__", "w");
-		if (!fw) {
-			perror("fopen");
-			return NULL;
-		}
-		fclose(fw);
-	}
-
-
-	/*listen(sa, 10);*/
-
-	attr = pth_attr_new();
-	pth_attr_set(attr, PTH_ATTR_NAME, GENERIC_HANDLER_NAME);
+	pth_attr_set(attr, PTH_ATTR_NAME, "smtpd_handler");
 	pth_attr_set(attr, PTH_ATTR_STACK_SIZE, 64 * 1024);
 	pth_attr_set(attr, PTH_ATTR_JOINABLE, FALSE);
-	period = 0;
-	t1 = t2 = time(NULL);
 
-	while (1) {
-		t2 = time(NULL);
-		if (t2 - t1 > 60) 
-		{
-			t1 = t2;
-			printf("%d,%d,'threads: %d (pth: %ld) messages: %d connections: %d (%ld per minute)'\n", connections, messages, threads, pth_ctrl(PTH_CTRL_GETTHREADS), messages, connections, (60 * connections) / (t2 - start_time));
-			fflush(stdout);
-			// pth_ctrl(PTH_CTRL_DUMPSTATE, stdout);
-		}
-
-		peer_len = sizeof(peer_addr);
-
-		sw = pth_accept(sa, (struct sockaddr *)&peer_addr, &peer_len);
-		if (threads > MAX_THREADS) {
-			(void)smtp_write_all(sw, BUSY, sizeof(BUSY) - 1, NULL);
-			close(sw);
-		}
-		else if (sw != -1)  {
-			tret = pth_spawn(attr, GENERIC_HANDLER, (void *)(long long)sw);
-			if (tret == NULL) {
-				fprintf(stderr, "Couldn't spawn thread %s\n", GENERIC_HANDLER_NAME);
-				close(sw);
+	for (;;) {
+		int fd = pth_accept(listener, NULL, NULL);
+		if (fd < 0) {
+			if (errno != EINTR) {
+				perror("accept");
+				pth_sleep(1);
 			}
+			continue;
 		}
-#ifdef DEBUG
-		else perror("pth_accept()");
-#endif
-
+		if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fd >= FD_SETSIZE) {
+			close(fd);
+			continue;
+		}
+		if (threads >= MAX_THREADS) {
+			(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, NULL);
+			close(fd);
+			continue;
+		}
+		if (!pth_spawn(attr, smtpd_handler, (void *)(intptr_t)fd))
+			close(fd);
 	}
 }
-
 int main(int argc, char *argv[])
 {
-	pth_attr_t attr;
-	struct sockaddr_in sar;
-	struct protoent *pe;
-	struct sockaddr_in peer_addr;
-	int peer_len;
-	int sa, sw;
-	int port;
-	int one = 1;
+	const char *config_argument = NULL;
+	const char *spool = "/var/spool/virtual";
+	int option;
+	while ((option = getopt(argc, argv, "c:s:")) != -1) {
+		switch (option) {
+			case 'c': config_argument = optarg; break;
+			case 's': spool = optarg; break;
+			default: return EXIT_FAILURE;
+		}
+	}
+	if (optind != argc) {
+		fprintf(stderr, "Usage: %s [-c config] [-s spool]\n", argv[0]);
+		return EXIT_FAILURE;
+	}
 
-	if (basic_init() == -1)
-		return -1;
+	char *config = config_argument ? strdup(config_argument) : find_config_file(argv[0]);
+	if (!config) {
+		perror("dummymail configuration");
+		return EXIT_FAILURE;
+	}
+	basic_init();
+	struct listener *listeners = NULL;
+	int status = for_each_listener(config, bind_listener, &listeners);
+	free(config);
+	if (status != 0 || !listeners) {
+		fprintf(stderr, "Failed to configure SMTP listeners\n");
+		goto failed;
+	}
 
-	/* PTH STARTS HERE */
-
-	pth_init();
+	if (smtp_drop_privileges(8, 8) != 0) {
+		perror("drop SMTP privileges");
+		goto failed;
+	}
+	if (chdir(spool) != 0) {
+		perror(spool);
+		goto failed;
+	}
+	if (!pth_init()) {
+		perror("pth_init");
+		goto failed;
+	}
 	signal(SIGPIPE, SIG_IGN);
 
-	/* Spawn the GENERIC server */
-
-	attr = pth_attr_new();
-	pth_attr_set(attr, PTH_ATTR_NAME, "generic_accept");
-	pth_attr_set(attr, PTH_ATTR_JOINABLE, FALSE);
-	int four = 4;
-	int six  = 6;
-	do_parse_conf_file(attr, argv[0]);
-	/*pth_spawn(attr, generic_accept, (void*)&four);*/
-	/*pth_spawn(attr, generic_accept, (void*)&six);*/
-
-	pth_yield(NULL);
-	if (setgid(8)) perror("setgid");
-	if (setuid(8)) perror("setuid");
-#ifndef DEBUG
-	daemon(1,0);
-#endif
-
-	/*
-		attr = pth_attr_new();
-		pth_attr_set(attr, PTH_ATTR_NAME, "smtp_test");
-		pth_spawn(attr, smtp_test, NULL);
-		*/
-	for (;;) {
-
-		/* Sleep for 1/4 of a second, and queue up lots of socket data (and save our precious CPU!) */
-		/* This usleep ties up all threads of execution.  It sounds stupid, but hybenating like this */
-		/* stop massive CPU usage when we're loaded. */
-
-		// usleep(250000);   
-
-		sleep(1);
-		pth_yield(NULL);
-
-		/* Just incase there is no activity, we'll have a much longer nap (but this one doesn't affect */
-		/* the other threads.  It's just a way for us to give any socket data a chance to be procesed. */
-
-		// pth_sleep(15);
-
-		// pth_yield(NULL);   /* The pth_sleep already yields */
-#ifdef MEGADEBUG
-		printf(".");
-		fflush(stdout);
-#endif
+	pth_attr_t attributes = pth_attr_new();
+	if (!attributes) {
+		perror("listener attributes");
+		goto failed;
 	}
+	pth_attr_set(attributes, PTH_ATTR_NAME, "generic_accept");
+	pth_attr_set(attributes, PTH_ATTR_JOINABLE, FALSE);
+	for (struct listener *listener = listeners; listener; listener = listener->next) {
+		if (listen(listener->fd, 10) != 0 ||
+		    !pth_spawn(attributes, generic_accept, (void *)(intptr_t)listener->fd)) {
+			perror("start SMTP listener");
+			pth_attr_destroy(attributes);
+			goto failed;
+		}
+	}
+	pth_attr_destroy(attributes);
+
+	for (;;) {
+		pth_sleep(60);
+		printf("%" PRIu64 ",%" PRIu64 ",'threads: %d (pth: %ld) messages: %" PRIu64
+		       " connections: %" PRIu64 "'\n",
+		       connections, messages, threads, pth_ctrl(PTH_CTRL_GETTHREADS), messages, connections);
+		fflush(stdout);
+	}
+
+failed:
+	close_listeners(listeners);
+	return EXIT_FAILURE;
 }
-/* vim: set ts=3 sts=0 sw=3 noet: */

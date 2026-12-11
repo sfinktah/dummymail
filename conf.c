@@ -9,9 +9,6 @@
 
 #define MAX_LINE_LENGTH 1024
 #define DEFAULT_PORT 25
-#define INCOMING "/var/spool/virtual"
-
-void *generic_accept(void *argument);
 
 static int parse_port(const char *text)
 {
@@ -157,51 +154,4 @@ char *find_config_file(const char *argv0)
 
 	errno = error;
 	return NULL;
-}
-
-static void *run_listener(void *argument)
-{
-	struct Address address = *(struct Address *)argument;
-
-	free(argument);
-	return generic_accept(&address);
-}
-
-static int spawn_listener(const struct Address *address, void *context)
-{
-	pth_attr_t attr = context;
-	struct Address *copy = malloc(sizeof(*copy));
-
-	if (!copy)
-		return -1;
-
-	*copy = *address;
-	if (!pth_spawn(attr, run_listener, copy)) {
-		free(copy);
-		return -1;
-	}
-
-	pth_yield(NULL);
-	return 0;
-}
-
-int do_parse_conf_file(pth_attr_t attr, const char *argv0)
-{
-	char *path = find_config_file(argv0);
-	int status;
-
-	if (!path) {
-		perror("dummymail.conf");
-		exit(4);
-	}
-
-	if (chdir(INCOMING) < 0) {
-		perror("chdir");
-		free(path);
-		exit(3);
-	}
-
-	status = for_each_listener(path, spawn_listener, attr);
-	free(path);
-	return status;
 }
