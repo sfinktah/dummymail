@@ -372,6 +372,7 @@ const char *smtp_process_line(struct smtp_state *state, char *line, smtp_deliver
             return "501 5.5.2 Missing greeting argument\r\n";
         smtp_reset_message(state);
         state->phase = SMTP_AWAIT_MAIL;
+        state->nState = SMTP_HELO;
         return "250 " MACHINE_NAME "\r\n";
     }
     if (strcasecmp(line, "QUIT") == 0) {
@@ -382,6 +383,7 @@ const char *smtp_process_line(struct smtp_state *state, char *line, smtp_deliver
         return "250 2.0.0 OK\r\n";
     if (strcasecmp(line, "RSET") == 0) {
         smtp_reset_message(state);
+        state->nState = SMTP_RSET;
         return "250 2.0.0 Reset state\r\n";
     }
     if (strncasecmp(line, "MAIL FROM:", 10) == 0) {
@@ -395,6 +397,7 @@ const char *smtp_process_line(struct smtp_state *state, char *line, smtp_deliver
         if (!state->szFrom)
             return "451 4.3.0 Temporary server error\r\n";
         state->phase = SMTP_AWAIT_RCPT;
+        state->nState = SMTP_MAIL_FROM;
         return "250 2.1.0 Sender ok\r\n";
     }
     if (strncasecmp(line, "RCPT TO:", 8) == 0)

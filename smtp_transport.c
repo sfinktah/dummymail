@@ -21,7 +21,20 @@ static int check_timeout(pth_event_t timeout)
     }
 
     /* A ready socket or buffered line may bypass Pth's event scheduler. */
-    if (pth_event_typeof(timeout) & PTH_EVENT_TIME) {
+    unsigned long type = pth_event_typeof(timeout);
+    if (type & PTH_EVENT_FUNC) {
+        int (*expired)(void *);
+        void *argument;
+        pth_time_t poll_interval;
+        if (!pth_event_extract(timeout, &expired, &argument, &poll_interval)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (expired(argument)) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+    } else if (type & PTH_EVENT_TIME) {
         pth_time_t end, now;
         pth_event_extract(timeout, &end);
         if (gettimeofday(&now, NULL) < 0)
@@ -44,8 +57,11 @@ static ssize_t receive_chunk(int fd, char *buffer, size_t capacity,
             return -1;
         received = pth_recv_ev(fd, buffer, capacity, 0, timeout);
     } while (received < 0 && errno == EINTR);
+    int receive_error = errno;
     if (check_timeout(timeout) < 0)
         return -1;
+    if (received < 0)
+        errno = receive_error;
     return received;
 }
 
@@ -116,9 +132,11 @@ int smtp_write_all(int fd, const void *buffer, size_t length, pth_event_t timeou
         if (check_timeout(timeout) < 0)
             return -1;
         ssize_t written = pth_send_ev(fd, pending, length, MSG_NOSIGNAL, timeout);
+        int send_error = errno;
         if (check_timeout(timeout) < 0)
             return -1;
         if (written < 0) {
+            errno = send_error;
             if (errno == EINTR)
                 continue;
             return -1;

@@ -51,6 +51,8 @@ enum smtp_phase {
 
 #define SMTP_RECIPIENT_MAX 64
 
+struct smtp_deadline;
+
 struct smtp_state {
     enum smtp_phase phase;
     int nState;
@@ -63,6 +65,7 @@ struct smtp_state {
     size_t nMessageLen;
     int message_error;
     int nRblResult;
+    const struct smtp_deadline *deadline;
 };
 
 typedef int (*smtp_delivery_fn)(const struct smtp_state *);

@@ -5,7 +5,7 @@ CFLAGS = $(CDEBUG) $(CC_OPT) -I. $(DEFS)
 # Transport and session support are shared by the daemon and unit tests.
 DAEMON_SUPPORT = error.o smtpd.o socket.o test_common.o deliver_message.o snprintf.o \
 	rbl.o transact_udp.o lazy_getaddr.o conf.o \
-	$(patsubst %.c,%.o,$(wildcard smtp_transport.c smtp_session.c))
+	$(patsubst %.c,%.o,$(wildcard smtp_transport.c smtp_session.c smtp_deadline.c))
 DAEMON_OBJECTS = dummymail.o $(DAEMON_SUPPORT)
 SAMPLE_OBJECTS = test_common.o sample.o geturl.o socket.o
 

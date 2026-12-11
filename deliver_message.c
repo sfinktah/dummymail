@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "deliver_message.h"
+#include "smtp_deadline.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -140,6 +141,33 @@ static int write_message(FILE *out, const struct smtp_state *state)
     return write_body(out, body);
 }
 
+static int delivery_can_continue(const struct smtp_state *state)
+{
+    struct timespec remaining;
+    return !state->deadline || smtp_deadline_remaining(state->deadline, &remaining) > 0;
+}
+
+static int wait_for_handler(pid_t child, const struct smtp_state *state)
+{
+    int status;
+    for (;;) {
+        pid_t waited = waitpid(child, &status, state->deadline ? WNOHANG : 0);
+        if (waited == child)
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+        if (waited < 0 && errno != EINTR)
+            return -1;
+        if (!delivery_can_continue(state)) {
+            (void)kill(-child, SIGKILL);
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            return -1;
+        }
+        if (state->deadline)
+            pth_nap(pth_time(0, 50000));
+    }
+}
+
 static int deliver_to_handler(const char *path, const struct smtp_state *state)
 {
     FILE *input = tmpfile();
@@ -148,23 +176,27 @@ static int deliver_to_handler(const char *path, const struct smtp_state *state)
 
     pid_t child;
     posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
     int result = -1;
-    if (write_message(input, state) != 0 || fflush(input) != 0 || fseek(input, 0, SEEK_SET) != 0)
+    if (write_message(input, state) != 0 || fflush(input) != 0 ||
+        fseek(input, 0, SEEK_SET) != 0 || !delivery_can_continue(state))
         goto done;
     if (posix_spawn_file_actions_init(&actions) != 0)
         goto done;
+    if (posix_spawnattr_init(&attributes) != 0)
+        goto destroy_actions;
 
+    int fd = fileno(input);
     char *const argv[] = { (char *)path, NULL };
-    if (posix_spawn_file_actions_adddup2(&actions, fileno(input), STDIN_FILENO) == 0 &&
-        posix_spawn(&child, path, &actions, NULL, argv, environ) == 0) {
-        int status;
-        pid_t waited;
-        do {
-            waited = waitpid(child, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        if (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0)
-            result = 0;
-    }
+    if (posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) == 0 &&
+        (fd == STDIN_FILENO || posix_spawn_file_actions_addclose(&actions, fd) == 0) &&
+        posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
+        posix_spawn(&child, path, &actions, &attributes, argv, environ) == 0)
+        result = wait_for_handler(child, state);
+
+    posix_spawnattr_destroy(&attributes);
+destroy_actions:
     posix_spawn_file_actions_destroy(&actions);
 done:
     fclose(input);
@@ -192,8 +224,9 @@ static int append_to_mailbox(int directory, const struct smtp_state *state)
 
     int result = -1;
     if (setvbuf(out, NULL, _IONBF, 0) == 0) {
-        if (write_message(out, state) == 0 && fflush(out) == 0 &&
-            fsync(fd) == 0 && fsync(directory) == 0) {
+        if (delivery_can_continue(state) && write_message(out, state) == 0 &&
+            fflush(out) == 0 && fsync(fd) == 0 && fsync(directory) == 0 &&
+            delivery_can_continue(state)) {
             result = 0;
         } else {
             /* Keep the previous mailbox contents if this append failed. */
@@ -209,7 +242,7 @@ static int append_to_mailbox(int directory, const struct smtp_state *state)
 int deliver_message(const struct smtp_state *state)
 {
     if (!state->szFrom || !state->szTo || !state->szRemoteIp ||
-        !state->szHost[0] || !state->szUser[0])
+        !state->szHost[0] || !state->szUser[0] || !delivery_can_continue(state))
         return -1;
 
     int directory = open(state->szHost, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

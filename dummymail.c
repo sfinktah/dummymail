@@ -20,6 +20,7 @@
 #include <pth.h>
 #include "conf.h"
 #include "smtp_session.h"
+#include "smtp_deadline.h"
 #include "smtp.h"
 #include "smtp_transport.h"
 #include "deliver_message.h"
@@ -31,7 +32,15 @@
 #define BUSY "421 Too many connections, please try again later\r\n"
 #define MAX_THREADS FD_SETSIZE 
 #define MAX_LINE 4096
-#define TIMEOUT 300 /* seconds */
+#ifndef SMTP_IDLE_SECONDS
+#define SMTP_IDLE_SECONDS 300
+#endif
+#ifndef SMTP_SESSION_SECONDS
+#define SMTP_SESSION_SECONDS 1800
+#endif
+#ifndef SMTP_TRANSACTION_SECONDS
+#define SMTP_TRANSACTION_SECONDS 600
+#endif
 static int threads;
 static uint64_t messages, connections;
 
@@ -65,8 +74,9 @@ int basic_init()
 static void *smtpd_handler(void *_arg)
 {
 	double load[3];
-	pth_event_t timeout;
-	struct smtp_state state = {0};
+	pth_event_t timeout = NULL;
+	struct smtp_deadline deadline;
+	struct smtp_state state = {.deadline = &deadline};
 	char caLine[MAX_LINE];
 	struct smtp_reader reader = {0};
 	int fd = (int)(intptr_t)_arg;
@@ -95,22 +105,30 @@ static void *smtpd_handler(void *_arg)
 	printf("RBL says: %i\n", state.nRblResult);
 #endif
 
-	if (smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, NULL) != 0)
+	if (smtp_deadline_init(&deadline, SMTP_SESSION_SECONDS) != 0)
+		goto done;
+	timeout = smtp_deadline_event(&deadline);
+	if (!timeout || smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, timeout) != 0)
 		goto done;
 
 	for (;;) {
-		timeout = pth_event(PTH_EVENT_TIME, pth_timeout(TIMEOUT, 0));
-		if (!timeout)
+		if (smtp_deadline_begin_idle(&deadline, SMTP_IDLE_SECONDS) != 0)
 			break;
 
 		size_t length;
 		enum smtp_line_result result =
 			smtp_read_line(&reader, fd, caLine, sizeof(caLine), &length, timeout);
-		pth_event_free(timeout, PTH_FREE_ALL);
+		smtp_deadline_end_idle(&deadline);
 
 		const char *output;
 		if (result == SMTP_LINE_OK) {
 			output = smtp_process_line(&state, caLine, deliver_message);
+			if (state.nState == SMTP_MAIL_FROM &&
+			    smtp_deadline_begin_transaction(&deadline, SMTP_TRANSACTION_SECONDS) != 0)
+				break;
+			if (state.nState == SMTP_HELO || state.nState == SMTP_RSET ||
+			    (state.phase == SMTP_AWAIT_MAIL && state.nState != SMTP_DOT))
+				smtp_deadline_end_transaction(&deadline);
 		} else if (result == SMTP_LINE_INVALID || result == SMTP_LINE_TOO_LONG) {
 			if (state.phase == SMTP_RECEIVING_DATA)
 				break;
@@ -119,16 +137,20 @@ static void *smtpd_handler(void *_arg)
 			break;
 		}
 
-		if (output && smtp_write_all(fd, output, strlen(output), NULL) != 0)
+		if (output && smtp_write_all(fd, output, strlen(output), timeout) != 0)
 			break;
 		if (result == SMTP_LINE_OK && state.nState == SMTP_DOT &&
 		    output && strncmp(output, "250 ", 4) == 0)
 			messages++;
+		if (result == SMTP_LINE_OK && state.nState == SMTP_DOT)
+			smtp_deadline_end_transaction(&deadline);
 		if (state.nState == SMTP_QUIT)
 			break;
 	}
 
 done:
+	if (timeout)
+		pth_event_free(timeout, PTH_FREE_ALL);
 
 #ifdef MEGADEBUG
 	printf("[%s] Ending Session\n", state.szRemoteIp);
@@ -229,7 +251,8 @@ static void *generic_accept(void *argument)
 			continue;
 		}
 		if (threads >= MAX_THREADS) {
-			(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, NULL);
+			/* An overloaded listener cannot wait for the peer to read a reply. */
+			(void)send(fd, BUSY, sizeof(BUSY) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 			close(fd);
 			continue;
 		}
