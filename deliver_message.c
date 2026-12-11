@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "deliver_message.h"
 #include "smtp_deadline.h"
 
@@ -147,21 +147,39 @@ static int delivery_can_continue(const struct smtp_state *state)
     return !state->deadline || smtp_deadline_remaining(state->deadline, &remaining) > 0;
 }
 
+static int delivery_error(const struct smtp_state *state, const char *operation, int error)
+{
+    fprintf(stderr, "dummymail: delivery for <%s> via %s/%s: %s: %s\n",
+            state->szTo ? state->szTo : "unknown",
+            state->szHost, state->szUser, operation, strerror(error ? error : EIO));
+    return -1;
+}
+
 static int wait_for_handler(pid_t child, const struct smtp_state *state)
 {
     int status;
     for (;;) {
         pid_t waited = waitpid(child, &status, state->deadline ? WNOHANG : 0);
-        if (waited == child)
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-        if (waited < 0 && errno != EINTR)
+        if (waited == child) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                return 0;
+            if (WIFEXITED(status)) {
+                fprintf(stderr, "dummymail: delivery for <%s> via %s/%s: handler exited with status %d\n",
+                        state->szTo, state->szHost, state->szUser, WEXITSTATUS(status));
+            } else if (WIFSIGNALED(status)) {
+                fprintf(stderr, "dummymail: delivery for <%s> via %s/%s: handler ended on signal %d\n",
+                        state->szTo, state->szHost, state->szUser, WTERMSIG(status));
+            }
             return -1;
+        }
+        if (waited < 0 && errno != EINTR)
+            return delivery_error(state, "wait for delivery handler", errno);
         if (!delivery_can_continue(state)) {
             (void)kill(-child, SIGKILL);
             do {
                 waited = waitpid(child, &status, 0);
             } while (waited < 0 && errno == EINTR);
-            return -1;
+            return delivery_error(state, "delivery handler deadline", ETIMEDOUT);
         }
         if (state->deadline)
             pth_nap(pth_time(0, 50000));
@@ -172,28 +190,45 @@ static int deliver_to_handler(const char *path, const struct smtp_state *state)
 {
     FILE *input = tmpfile();
     if (!input)
-        return -1;
+        return delivery_error(state, "create handler input", errno);
 
     pid_t child;
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     int result = -1;
-    if (write_message(input, state) != 0 || fflush(input) != 0 ||
-        fseek(input, 0, SEEK_SET) != 0 || !delivery_can_continue(state))
+
+    errno = 0;
+    if (write_message(input, state) != 0 || fflush(input) != 0 || fseek(input, 0, SEEK_SET) != 0) {
+        delivery_error(state, "prepare handler input", errno);
         goto done;
-    if (posix_spawn_file_actions_init(&actions) != 0)
+    }
+    if (!delivery_can_continue(state)) {
+        delivery_error(state, "delivery handler deadline", ETIMEDOUT);
         goto done;
-    if (posix_spawnattr_init(&attributes) != 0)
+    }
+
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error != 0) {
+        delivery_error(state, "initialize delivery handler file actions", error);
+        goto done;
+    }
+    error = posix_spawnattr_init(&attributes);
+    if (error != 0) {
+        delivery_error(state, "initialize delivery handler attributes", error);
         goto destroy_actions;
+    }
 
     int fd = fileno(input);
     char *const argv[] = { (char *)path, NULL };
-    if (posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO) == 0 &&
-        (fd == STDIN_FILENO || posix_spawn_file_actions_addclose(&actions, fd) == 0) &&
-        posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
-        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
-        posix_spawn(&child, path, &actions, &attributes, argv, environ) == 0)
+    if ((error = posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO)) == 0 &&
+        (fd == STDIN_FILENO || (error = posix_spawn_file_actions_addclose(&actions, fd)) == 0) &&
+        (error = posix_spawnattr_setpgroup(&attributes, 0)) == 0 &&
+        (error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP)) == 0 &&
+        (error = posix_spawn(&child, path, &actions, &attributes, argv, environ)) == 0) {
         result = wait_for_handler(child, state);
+    } else {
+        delivery_error(state, "start delivery handler", error);
+    }
 
     posix_spawnattr_destroy(&attributes);
 destroy_actions:
@@ -203,60 +238,162 @@ done:
     return result;
 }
 
-static int append_to_mailbox(int directory, const struct smtp_state *state)
+static int write_mailbox(FILE *out, int directory, off_t previous_size,
+                         int created_entry, const struct smtp_state *state)
 {
-    int fd = openat(directory, state->szUser,
-                    O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = fileno(out);
+    if (setvbuf(out, NULL, _IONBF, 0) != 0)
+        return delivery_error(state, "configure mailbox stream", EIO);
+    if (!delivery_can_continue(state))
+        return delivery_error(state, "mailbox delivery deadline", ETIMEDOUT);
+
+    const char *failure;
+    int error;
+    errno = 0;
+    if (write_message(out, state) != 0 || fflush(out) != 0) {
+        failure = "append to mailbox";
+        error = errno;
+    } else if (fsync(fd) != 0) {
+        failure = "sync mailbox";
+        error = errno;
+    } else if (created_entry && fsync(directory) != 0) {
+        failure = "sync mailbox directory";
+        error = errno;
+    } else if (!delivery_can_continue(state)) {
+        failure = "mailbox delivery deadline";
+        error = ETIMEDOUT;
+    } else {
+        return 0;
+    }
+
+    delivery_error(state, failure, error);
+    if (ftruncate(fd, previous_size) != 0 || fsync(fd) != 0)
+        delivery_error(state, "restore mailbox after failed append", errno);
+    return -1;
+}
+
+static int append_to_mailbox(int directory, const char *mailbox, int create,
+                             const struct smtp_state *state)
+{
+    int flags = O_WRONLY | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+    int fd = openat(directory, mailbox, flags | (create ? O_CREAT : 0), 0600);
     if (fd < 0)
-        return -1;
+        return delivery_error(state, "open mailbox", errno);
 
     struct stat info;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &info) != 0 ||
-        !S_ISREG(info.st_mode) || (info.st_mode & 0111)) {
-        close(fd);
-        return -1;
-    }
-    FILE *out = fdopen(fd, "a");
-    if (!out) {
-        close(fd);
-        return -1;
-    }
-
     int result = -1;
-    if (setvbuf(out, NULL, _IONBF, 0) == 0) {
-        if (delivery_can_continue(state) && write_message(out, state) == 0 &&
-            fflush(out) == 0 && fsync(fd) == 0 && fsync(directory) == 0 &&
-            delivery_can_continue(state)) {
-            result = 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        delivery_error(state, "lock mailbox", errno);
+    } else if (fstat(fd, &info) != 0) {
+        delivery_error(state, "inspect mailbox", errno);
+    } else if (!S_ISREG(info.st_mode) || (info.st_mode & 0111)) {
+        delivery_error(state, "mailbox target is not a regular non-executable file", EINVAL);
+    } else {
+        FILE *out = fdopen(fd, "a");
+        if (!out) {
+            delivery_error(state, "open mailbox stream", errno);
         } else {
-            /* Keep the previous mailbox contents if this append failed. */
-            if (ftruncate(fd, info.st_size) == 0)
-                (void)fsync(fd);
+            result = write_mailbox(out, directory, info.st_size, create, state);
+            if (fclose(out) != 0)
+                result = delivery_error(state, "close mailbox", errno);
+            return result;
         }
     }
-    if (fclose(out) != 0)
-        result = -1;
+    close(fd);
     return result;
+}
+
+static int open_alias_parent(int directory, char **mailbox)
+{
+    char *component = *mailbox;
+    char *slash;
+    while ((slash = strchr(component, '/')) != NULL) {
+        *slash = '\0';
+        int next = openat(directory, component, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = errno;
+        close(directory);
+        if (next < 0) {
+            errno = error;
+            return -1;
+        }
+        directory = next;
+        component = slash + 1;
+    }
+    *mailbox = component;
+    return directory;
+}
+
+static int deliver_to_alias(const char *path, const struct smtp_state *state)
+{
+    char *target = realpath(path, NULL);
+    if (!target)
+        return delivery_error(state, "resolve mailbox alias", errno);
+
+    const char *const spools[] = {".", "/var/mail", "/var/spool/mail"};
+    int result = -1;
+    for (size_t i = 0; i < sizeof(spools) / sizeof(spools[0]); i++) {
+        char *root = realpath(spools[i], NULL);
+        if (!root)
+            continue;
+        size_t size = strlen(root);
+        if (strncmp(target, root, size) != 0 || target[size] != '/' || !target[size + 1]) {
+            free(root);
+            continue;
+        }
+
+        int directory = open(i == 0 ? "." : root, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = errno;
+        free(root);
+        if (directory >= 0) {
+            char *mailbox = target + size + 1;
+            /* Reopen beneath the allowed spool without following any new links. */
+            directory = open_alias_parent(directory, &mailbox);
+            error = errno;
+            if (directory >= 0) {
+                result = append_to_mailbox(directory, mailbox, 0, state);
+                close(directory);
+                free(target);
+                return result;
+            }
+        }
+        free(target);
+        return delivery_error(state, "open mailbox alias directory", error);
+    }
+
+    free(target);
+    return delivery_error(state, "mailbox alias target is outside the mail spools", EPERM);
 }
 
 int deliver_message(const struct smtp_state *state)
 {
     if (!state->szFrom || !state->szTo || !state->szRemoteIp ||
-        !state->szHost[0] || !state->szUser[0] || !delivery_can_continue(state))
-        return -1;
+        !state->szHost[0] || !state->szUser[0])
+        return delivery_error(state, "missing envelope or mailbox", EINVAL);
+    if (!delivery_can_continue(state))
+        return delivery_error(state, "delivery deadline", ETIMEDOUT);
 
     int directory = open(state->szHost, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0)
-        return -1;
+        return delivery_error(state, "open virtual domain directory", errno);
 
+    char path[2 * SMTP_RECIPIENT_MAX + 2];
+    snprintf(path, sizeof(path), "%s/%s", state->szHost, state->szUser);
     struct stat info;
     int result;
-    if (fstatat(directory, state->szUser, &info, AT_SYMLINK_NOFOLLOW) == 0 && (info.st_mode & 0111)) {
-        char path[2 * SMTP_RECIPIENT_MAX + 2];
-        snprintf(path, sizeof(path), "%s/%s", state->szHost, state->szUser);
-        result = S_ISREG(info.st_mode) ? deliver_to_handler(path, state) : -1;
+    if (fstatat(directory, state->szUser, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+        int error = errno;
+        if (error == ENOENT)
+            result = append_to_mailbox(directory, state->szUser, 1, state);
+        else
+            result = delivery_error(state, "inspect delivery target", error);
+    } else if (S_ISLNK(info.st_mode)) {
+        result = deliver_to_alias(path, state);
+    } else if (!S_ISREG(info.st_mode)) {
+        result = delivery_error(state, "delivery target is not a regular file or mailbox alias", EINVAL);
+    } else if (info.st_mode & 0111) {
+        result = deliver_to_handler(path, state);
     } else {
-        result = append_to_mailbox(directory, state);
+        result = append_to_mailbox(directory, state->szUser, 0, state);
     }
     close(directory);
     return result;

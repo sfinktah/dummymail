@@ -94,6 +94,34 @@ def check_transactions(host, ipv4_port, ipv6_port, mailbox):
     assert b"not written" not in stored
 
 
+def check_aliases(host, port, mailbox, root):
+    recipients = (
+        (b"sfinktah@spamtrak.org", b"apex mailbox alias"),
+        (b"sfinktah@dummymail.spamtrak.org", b"explicit subdomain mailbox alias"),
+        (b"sfinktah@branch.spamtrak.org", b"wildcard subdomain mailbox alias"),
+    )
+    with session(host, port) as (sock, file):
+        command(sock, file, b"EHLO localhost", b"250")
+        for recipient, body in recipients:
+            command(sock, file, b"MAIL FROM:<sender@example.test>", b"250")
+            command(sock, file, b"RCPT TO:<" + recipient + b">", b"250")
+            command(sock, file, b"DATA", b"354")
+            send_message(sock, file, body)
+        command(sock, file, b"MAIL FROM:<sender@example.test>", b"250")
+        command(sock, file, b"RCPT TO:<unknown@dummymail.spamtrak.org>", b"250")
+        command(sock, file, b"DATA", b"354")
+        send_message(sock, file, b"Message admitted by the existing catch-all")
+        command(sock, file, b"QUIT", b"221")
+
+    stored = mailbox.read_bytes()
+    for recipient, body in recipients:
+        assert stored.count(body + b"\n") == 1, stored
+        assert b"for <" + recipient + b">" in stored
+    named_mailbox = (root / "spamtrak.org" / "unknown").read_bytes()
+    assert b"Message admitted by the existing catch-all" in named_mailbox
+    assert b"Message admitted by the existing catch-all" not in stored
+
+
 def check_cleanup(proc, host, port, mailbox):
     fd_dir = f"/proc/{proc.pid}/fd"
     baseline = len(os.listdir(fd_dir))
@@ -143,10 +171,20 @@ def main():
         unavailable.mkdir()
         mailbox = domain / "inbox"
         mailbox.touch(mode=0o600)
+        alias_mailbox = root / "mail" / "sfinktah"
+        alias_mailbox.parent.mkdir()
+        alias_mailbox.touch(mode=0o600)
+        (root / "sfinktah").symlink_to(alias_mailbox)
+        alias_domain = root / "spamtrak.org"
+        alias_domain.mkdir()
+        (alias_domain / "%").symlink_to(alias_mailbox)
+        (alias_domain / "sfinktah").symlink_to("../sfinktah")
         if os.geteuid() == 0:
             root.chmod(0o711)
             os.chown(domain, 8, 8)
             os.chown(mailbox, 8, 8)
+            os.chown(alias_mailbox, 8, 8)
+            os.chown(alias_domain, 8, 8)
 
         host = "127.0.0.1"
         ipv4_port = unused_port(socket.AF_INET, host)
@@ -162,6 +200,7 @@ def main():
             try:
                 wait_until_ready(proc, host, ipv4_port)
                 check_transactions(host, ipv4_port, ipv6_port, mailbox)
+                check_aliases(host, ipv4_port, alias_mailbox, root)
                 if not standard:
                     check_cleanup(proc, host, ipv4_port, mailbox)
             except BaseException:
@@ -176,6 +215,8 @@ def main():
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+            log.seek(0)
+            assert b"delivery target is not a regular file or mailbox alias" in log.read()
     print("Loopback SMTP delivery passed" if standard else
           "Loopback SMTP delivery, deadlines and cleanup passed")
 
