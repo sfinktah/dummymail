@@ -39,6 +39,8 @@ $(TEST_SUPPORT): $(TEST_SUPPORT_OBJECTS) Makefile | $(TEST_BUILD_DIR)
 	rm -f $@
 	$(AR) rcs $@ $(TEST_SUPPORT_OBJECTS)
 
+$(TEST_BUILD_DIR)/test_data: override LDFLAGS += -Wl,--wrap=realloc
+
 $(TEST_BUILD_DIR)/%: tests/%.c $(TEST_SUPPORT) | $(TEST_BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -MF $@.d $(LDFLAGS) -o $@ $< $(TEST_SUPPORT) $(LIBS)
 

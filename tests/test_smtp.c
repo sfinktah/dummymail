@@ -27,7 +27,7 @@ static const char *send_line(struct smtp_state *state, const char *line, smtp_de
     char buffer[256];
     assert(strlen(line) < sizeof(buffer));
     strcpy(buffer, line);
-    return smtp_process_line(state, buffer, deliver);
+    return smtp_process_line(state, buffer, strlen(buffer), deliver);
 }
 
 static void expect_reply(struct smtp_state *state, const char *line,

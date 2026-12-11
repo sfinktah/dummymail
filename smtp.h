@@ -50,6 +50,14 @@ enum smtp_phase {
 };
 
 #define SMTP_RECIPIENT_MAX 64
+#define SMTP_MAX_MESSAGE_SIZE ((size_t)1024 * 1024)
+
+enum smtp_data_error {
+    SMTP_DATA_OK,
+    SMTP_DATA_TOO_LARGE,
+    SMTP_DATA_BAD_LINE,
+    SMTP_DATA_TEMPORARY_FAILURE
+};
 
 struct smtp_deadline;
 
@@ -63,14 +71,19 @@ struct smtp_state {
     char szUser[SMTP_RECIPIENT_MAX + 1];
     char szHost[SMTP_RECIPIENT_MAX + 1];
     size_t nMessageLen;
-    int message_error;
+    size_t message_wire_length;
+    size_t message_capacity;
+    enum smtp_data_error message_error;
     int nRblResult;
     const struct smtp_deadline *deadline;
 };
 
 typedef int (*smtp_delivery_fn)(const struct smtp_state *);
 
-const char *smtp_process_line(struct smtp_state *state, char *line, smtp_delivery_fn deliver);
+/* line has a terminator at length and contains no NUL, CR, or LF before it. */
+const char *smtp_process_line(struct smtp_state *state, char *line, size_t length,
+                              smtp_delivery_fn deliver);
+void smtp_discard_data(struct smtp_state *state, enum smtp_data_error error);
 void smtp_reset_message(struct smtp_state *state);
 
 #endif

@@ -18,7 +18,6 @@
 
 
 #define MACHINE_NAME "mail"
-#define MAX_MESSAGE_SIZE (1024 * 1024)
 
 
 int exists(char *filename) {
@@ -253,17 +252,34 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 }
 
 
+static void clear_message_buffer(struct smtp_state *state)
+{
+    FREE(state->szMessage);
+    state->nMessageLen = 0;
+    state->message_wire_length = 0;
+    state->message_capacity = 0;
+}
+
 void smtp_reset_message(struct smtp_state *state)
 {
     FREE(state->szFrom);
     FREE(state->szTo);
-    FREE(state->szMessage);
+    clear_message_buffer(state);
     state->szUser[0] = '\0';
     state->szHost[0] = '\0';
-    state->nMessageLen = 0;
-    state->message_error = 0;
+    state->message_error = SMTP_DATA_OK;
     if (state->phase != SMTP_AWAIT_HELO)
         state->phase = SMTP_AWAIT_MAIL;
+}
+
+void smtp_discard_data(struct smtp_state *state, enum smtp_data_error error)
+{
+    if (state->phase != SMTP_RECEIVING_DATA ||
+        state->message_error != SMTP_DATA_OK || error == SMTP_DATA_OK)
+        return;
+
+    state->message_error = error;
+    clear_message_buffer(state);
 }
 
 static char *skip_spaces(char *text)
@@ -330,40 +346,72 @@ static const char *finish_message(struct smtp_state *state, smtp_delivery_fn del
 {
     state->nState = SMTP_DOT;
     const char *result = "451 4.3.0 Temporary delivery failure\r\n";
-    if (!state->message_error && deliver && deliver(state) == 0)
-        result = "250 2.0.0 Message accepted for delivery\r\n";
+    switch (state->message_error) {
+        case SMTP_DATA_OK:
+            if (deliver && deliver(state) == 0)
+                result = "250 2.0.0 Message accepted for delivery\r\n";
+            break;
+        case SMTP_DATA_TOO_LARGE:
+            result = "552 5.3.4 Message exceeds fixed maximum message size\r\n";
+            break;
+        case SMTP_DATA_BAD_LINE:
+            result = "554 5.6.0 Invalid message data\r\n";
+            break;
+        case SMTP_DATA_TEMPORARY_FAILURE:
+            result = "451 4.3.0 Temporary server error\r\n";
+            break;
+    }
     smtp_reset_message(state);
     return result;
 }
 
-static void append_message_line(struct smtp_state *state, const char *line)
+static void append_message_line(struct smtp_state *state, const char *line, size_t length)
 {
-    if (*line == '.')
-        line++;
-    if (state->message_error || state->nMessageLen >= MAX_MESSAGE_SIZE)
+    if (state->message_error != SMTP_DATA_OK)
         return;
-    size_t length = strlen(line);
-    char *message = realloc(state->szMessage, state->nMessageLen + length + 2);
-    if (!message) {
-        state->message_error = 1;
+    if (length && *line == '.') {
+        line++;
+        length--;
+    }
+
+    /* Account for the required CRLF even though the spool stores LF. */
+    size_t remaining = SMTP_MAX_MESSAGE_SIZE - state->message_wire_length;
+    if (remaining < 2 || length > remaining - 2) {
+        smtp_discard_data(state, SMTP_DATA_TOO_LARGE);
         return;
     }
-    memcpy(message + state->nMessageLen, line, length);
-    state->nMessageLen += length;
-    message[state->nMessageLen++] = '\n';
-    message[state->nMessageLen] = '\0';
-    state->szMessage = message;
+
+    size_t needed = state->nMessageLen + length + 2;
+    if (needed > state->message_capacity) {
+        size_t capacity = state->message_capacity ? state->message_capacity : 1024;
+        while (capacity < needed)
+            capacity *= 2;
+        char *message = realloc(state->szMessage, capacity);
+        if (!message) {
+            smtp_discard_data(state, SMTP_DATA_TEMPORARY_FAILURE);
+            return;
+        }
+        state->szMessage = message;
+        state->message_capacity = capacity;
+    }
+
+    char *tail = state->szMessage + state->nMessageLen;
+    memcpy(tail, line, length);
+    tail[length] = '\n';
+    tail[length + 1] = '\0';
+    state->nMessageLen += length + 1;
+    state->message_wire_length += length + 2;
 }
 
-const char *smtp_process_line(struct smtp_state *state, char *line, smtp_delivery_fn deliver)
+const char *smtp_process_line(struct smtp_state *state, char *line, size_t length,
+                              smtp_delivery_fn deliver)
 {
-    line[strcspn(line, "\r\n")] = '\0';
     state->nState = SMTP_UNKNOWN;
 
     if (state->phase == SMTP_RECEIVING_DATA) {
-        if (strcmp(line, ".") == 0)
+        if (length == 1 && *line == '.')
             return finish_message(state, deliver);
-        append_message_line(state, line);
+        append_message_line(state, line, length);
         return NULL;
     }
 

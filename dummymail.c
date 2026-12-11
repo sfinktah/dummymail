@@ -122,7 +122,7 @@ static void *smtpd_handler(void *_arg)
 
 		const char *output;
 		if (result == SMTP_LINE_OK) {
-			output = smtp_process_line(&state, caLine, deliver_message);
+			output = smtp_process_line(&state, caLine, length, deliver_message);
 			if (state.nState == SMTP_MAIL_FROM &&
 			    smtp_deadline_begin_transaction(&deadline, SMTP_TRANSACTION_SECONDS) != 0)
 				break;
@@ -130,8 +130,11 @@ static void *smtpd_handler(void *_arg)
 			    (state.phase == SMTP_AWAIT_MAIL && state.nState != SMTP_DOT))
 				smtp_deadline_end_transaction(&deadline);
 		} else if (result == SMTP_LINE_INVALID || result == SMTP_LINE_TOO_LONG) {
-			if (state.phase == SMTP_RECEIVING_DATA)
-				break;
+			if (state.phase == SMTP_RECEIVING_DATA) {
+				smtp_discard_data(&state, result == SMTP_LINE_TOO_LONG ?
+				                  SMTP_DATA_TOO_LARGE : SMTP_DATA_BAD_LINE);
+				continue;
+			}
 			output = "500 5.5.2 Invalid or oversized command line\r\n";
 		} else {
 			break;
