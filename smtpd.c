@@ -147,7 +147,7 @@ inline char mytolower(char p) {
 
 int spc_email_isvalid(char *address, char *user, char *host) {
 	int         count = 0, user_count = 0;
-	char        *c, *domain;
+	char        *c, *domain, *separator;
 	int         file_found = 0;
 	char        vdir[96];
 	static char *rfc822_specials = "()<>@,;:\\\"[]";
@@ -165,25 +165,19 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 			}
 
 			if (!*c++) return 0;
-			if (*c == '@') {
-				// *c = 0;
-				break;
-			}
+			if (*c == '@') break;
 			user_count ++;
 
 			if (*c != '.') return 0;
 			continue;
 		}
-		if (*c == '@') {
-			*c = 0;
-			break;
-		}
+		if (*c == '@') break;
 		if (*c <= ' ' || *c >= 127) return 0;
 		if (strchr(rfc822_specials, *c)) return 0;
 
 	}
-	if (c == address || *(c - 1) == '.') return 0;
-
+	if (c == address || *c != '@' || *(c - 1) == '.') return 0;
+	separator = c;
 
 	/* next we validate the domain portion (name@domain) */
 	if (!*(domain = ++c)) return 0;
@@ -225,10 +219,12 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 	}
 	*/
 
-	/* Check for ondisk file that matches */
+	/* Isolate the local part only while validating the mailbox. */
+	*separator = '\0';
 	if (strstr(address, "master") ||
-			strstr(address, "abuse")) 
+			strstr(address, "abuse"))
 	{
+		*separator = '@';
 		return 1;
 	}
 
@@ -267,7 +263,7 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 
 	strcpy(user, address);
 	strcpy(host, domain);
-	address[strlen(address)] = '@';
+	*separator = '@';
 
 	return (file_found ? 1 : -1);
 }
