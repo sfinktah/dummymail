@@ -19,14 +19,14 @@
 #include "conf.h"
 #include "socket.h"
 #include "smtp.h"
-#include "test_common.h"
+#include "smtp_transport.h"
 #include "deliver_message.h"
 #ifdef RBL
 #include "rbl.h"
 #endif
 
 #define GREETING "220 mail Service Ready\r\n"
-#define BUSY "450 Too many connections, please try again later\n"
+#define BUSY "421 Too many connections, please try again later\r\n"
 #define DEBUG
 // #define MEGADEBUG
 // #define MEGAMEGADEBUG
@@ -91,13 +91,8 @@ static void *smtpd_handler(void *_arg)
 	pth_event_t timeout;
 	struct smtp_state state = {0};
 	char caLine[MAX_LINE];
-	char str[1024];
-	const char *output;
+	struct smtp_reader reader = {0};
 	int fd = (int)((long)_arg);
-	int n;
-	#ifdef RBL
-	int rbl_result = 0;
-#endif
 	int len = sizeof(struct sockaddr_in);
 	struct sockaddr_in peer;
 
@@ -121,7 +116,7 @@ static void *smtpd_handler(void *_arg)
 
 	getloadavg(load, 10);
 	if (load[1] > 5) {
-		pth_send(fd, BUSY, strlen(BUSY), MSG_NOSIGNAL);
+		smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, NULL);
 		close(fd);
 
 		threads --;                                                                                                                                                
@@ -134,64 +129,40 @@ static void *smtpd_handler(void *_arg)
 	printf("RBL says: %i\n", state.nRblResult);
 #endif
 
-	pth_send(fd, GREETING, strlen(GREETING), MSG_NOSIGNAL);
+	if (smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, NULL) != 0)
+		goto done;
 
-	/* read request */
 	for (;;) {
-
-		/* Set timeout */
-
-		// pth_yield(NULL);
-		timeout = pth_event(PTH_EVENT_TIME, pth_timeout(TIMEOUT,0));
-		n = pth_readline_ev(fd, caLine, MAX_LINE - 1, timeout);
-
-		if (pth_event_status(timeout) == PTH_STATUS_OCCURRED) {
-#ifdef MEGADEBUG
-			printf("[%s] Timeout \n", state.szRemoteIp);
-			if (n > 0 ) {
-				caLine[n] = 0; 
-				printf("[%s] Partial String '%s'\n", state.szRemoteIp, caLine);
-			}
-#endif
+		timeout = pth_event(PTH_EVENT_TIME, pth_timeout(TIMEOUT, 0));
+		if (!timeout)
 			break;
-		}
 
+		size_t length;
+		enum smtp_line_result result =
+			smtp_read_line(&reader, fd, caLine, sizeof(caLine), &length, timeout);
 		pth_event_free(timeout, PTH_FREE_ALL);
 
-		if (n < 0) {
-#ifdef MEGADEBUG
-			printf("[%s] read error: errno=%d\n", state.szRemoteIp, errno);
-#endif
-			break;
-		}
-		if (n == 0) {
-#ifdef MEGADEBUG
-			printf("[%s] Remote Site Ended Transmission\n", state.szRemoteIp);
-#endif
-			break;
-		}
-
-		caLine[n] = 0;
-
-#ifdef MEGADEBUG
-#ifndef MEGAMEGADEBUG
-		if (state.nState != SMTP_IN_DATA)
-#endif
-			printf("[%s] << %s", state.szRemoteIp, caLine);
-#endif
-
-		output = smtp_process_line(&state, caLine, deliver_message);
-		if (output) {
-			n = pth_send(fd, output, strlen(output), MSG_NOSIGNAL);
-			if (n <= 0)
+		const char *output;
+		if (result == SMTP_LINE_OK) {
+			output = smtp_process_line(&state, caLine, deliver_message);
+		} else if (result == SMTP_LINE_INVALID || result == SMTP_LINE_TOO_LONG) {
+			if (state.phase == SMTP_RECEIVING_DATA)
 				break;
-			if (state.nState == SMTP_DOT && strncmp(output, "250 ", 4) == 0)
-				messages++;
+			output = "500 5.5.2 Invalid or oversized command line\r\n";
+		} else {
+			break;
 		}
+
+		if (output && smtp_write_all(fd, output, strlen(output), NULL) != 0)
+			break;
+		if (result == SMTP_LINE_OK && state.nState == SMTP_DOT &&
+		    output && strncmp(output, "250 ", 4) == 0)
+			messages++;
 		if (state.nState == SMTP_QUIT)
 			break;
-
 	}
+
+done:
 
 #ifdef MEGADEBUG
 	printf("[%s] Ending Session\n", state.szRemoteIp);
@@ -413,7 +384,7 @@ void *generic_accept(void *_arg)
 
 		sw = pth_accept(sa, (struct sockaddr *)&peer_addr, &peer_len);
 		if (threads > MAX_THREADS) {
-			(void)pth_send(sw, BUSY, strlen(BUSY), MSG_NOSIGNAL);
+			(void)smtp_write_all(sw, BUSY, sizeof(BUSY) - 1, NULL);
 			close(sw);
 		}
 		else if (sw != -1)  {
