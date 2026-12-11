@@ -1,11 +1,7 @@
-#include        <stdio.h>
-#include        <stdlib.h>
+#ifndef DUMMYMAIL_GETURL_H
+#define DUMMYMAIL_GETURL_H
 
-#include "socket.h"
-#ifdef PTH
-#include <pth.h>
+char *get_url(const char *url);
+char *get_url_proxied(const char *url, const char *proxy);
+
 #endif
-
-extern char* get_url(char* url);
-extern char* get_url_proxied(char* url, char *proxy);
-

@@ -1,108 +1,120 @@
+#define _GNU_SOURCE
 #include "pth_compat.h"
 #include "geturl.h"
+#include "socket.h"
 
-#undef DEBUG
+#define MAX_HTTP_RESPONSE (4 * 1024 * 1024)
 
-char* _get_url(char* url, char *proxy)
+static char *read_response(int fd)
 {
-	char *host, *document, *postdata, *page, *pageptr;
-	char *p, *q;
-	int sock;
-	int data;
-	int memsize;
-	int read;
+	char chunk[PACKET_BUFFER_SIZE];
+	char *response = malloc(1);
+	size_t used = 0;
+	size_t capacity = 1;
 
-	if (!strncmp(url, "http://", 7))
-		url += 7;
-
-	q = strchr(url, '/');
-	if (!q || !(document = strdup(q)))
+	if (!response)
 		return NULL;
 
-	if (!(host = strdup(url))) {
-		free(document);
-		return NULL;
-	}
+	for (;;) {
+		ssize_t received = pth_recv(fd, chunk, sizeof(chunk), 0);
+		size_t required;
 
-	if (!(q = strchr(host, '/'))) {
-		free(document);
-		free(host);
-		return NULL;
-	}
-
-	*q = 0;
-
-	if (!(postdata = (char *)malloc((strlen(url) + 256 + 128) & 0xffffff00))) {
-		free(document);
-		free(host);
-		return NULL;
-	}
-
-	if (proxy) 
-		sprintf(postdata, "GET http://%s%s HTTP/1.0\r\n\r\n", host, document);
-	else
-		sprintf(postdata, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n",document, host);
-
-#ifdef DEBUG
-	puts(postdata);
-#endif
-
-	free(document);
-
-	if (!proxy)
-		sock = connect_socket(host, 80, NULL);
-	else
-		sock = connect_socket(proxy, 80, NULL);
-
-	if (sock == -1) {
-		free(postdata);
-		return NULL;
-	}
-
-	if (pth_send(sock, postdata, strlen(postdata), MSG_NOSIGNAL) < strlen(postdata)) {
-		free(postdata);
-		free(host);
-		return NULL;
-	}
-
-	free(host);
-	free(postdata);
-
-	memsize = 2048;
-	pageptr = page = (char *)malloc(memsize);
-
-	if (!page) {
-		return NULL;
-	}
-
-	do {
-		read = pth_recv(sock, pageptr, 2048, MSG_NOSIGNAL);
-		if (read > 0) {
-			pageptr += read;
-			memsize += read;
-			page = (char *)realloc(page, memsize);
+		if (received == 0) {
+			response[used] = '\0';
+			return response;
+		}
+		if (received < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
 		}
 
-	} while (page && read > 0);
+		if ((size_t)received > MAX_HTTP_RESPONSE - used) {
+			errno = EFBIG;
+			break;
+		}
 
-	if (!page) {
+		required = used + received + 1;
+		if (required > capacity) {
+			char *grown;
+			size_t new_capacity = capacity;
+
+			while (new_capacity < required)
+				new_capacity *= 2;
+			if (new_capacity > MAX_HTTP_RESPONSE + 1)
+				new_capacity = MAX_HTTP_RESPONSE + 1;
+
+			grown = realloc(response, new_capacity);
+			if (!grown)
+				break;
+
+			response = grown;
+			capacity = new_capacity;
+		}
+
+		memcpy(response + used, chunk, received);
+		used += received;
+	}
+
+	free(response);
+	return NULL;
+}
+
+static char *request_url(const char *url, const char *proxy)
+{
+	const char *document;
+	char *host;
+	char *request = NULL;
+	char *response = NULL;
+	int fd;
+	int length;
+	int error;
+
+	if (strncmp(url, "http://", 7) == 0)
+		url += 7;
+
+	document = strchr(url, '/');
+	if (!document || document == url) {
+		errno = EINVAL;
 		return NULL;
 	}
 
-	*pageptr = 0;
-#ifdef DEBUG
-	 puts(page);
-#endif
+	host = strndup(url, document - url);
+	if (!host)
+		return NULL;
 
-	return page;
+	if (proxy)
+		length = asprintf(&request, "GET http://%s%s HTTP/1.0\r\n\r\n", host, document);
+	else
+		length = asprintf(&request, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", document, host);
+
+	if (length < 0) {
+		free(host);
+		return NULL;
+	}
+
+	fd = connect_socket(proxy ? proxy : host, 80, NULL);
+	free(host);
+	if (fd < 0) {
+		free(request);
+		return NULL;
+	}
+
+	if (socket_send_all(fd, request, length) == 0)
+		response = read_response(fd);
+	error = errno;
+	close(fd);
+	free(request);
+	errno = error;
+	return response;
 }
 
-char* get_url(char* url)
+char *get_url(const char *url)
 {
-	_get_url(url, NULL);
+	return request_url(url, NULL);
 }
 
-char* get_url_proxied(char* url, char *proxy)
+char *get_url_proxied(const char *url, const char *proxy)
 {
-	_get_url(url, proxy);
+	return request_url(url, proxy);
 }

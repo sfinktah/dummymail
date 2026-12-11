@@ -5,229 +5,146 @@
 extern FILE *flog;
 #endif
 
-struct sockaddr *getaddrbyany(const char *sp_name)
+static int resolve_ipv4(const char *host, int port, struct sockaddr_in *address)
 {
-	/*
-	   struct hostent *sp_he;
-	   int i, len;
-
-	   len = strlen(sp_name);
-
-	   if (len < 7)
-	   return -1;
-
-	   for (i=0; i<len; i++) {
-	   if (isalpha(sp_name[i])) {
-	   for (sp_he=(void *)i=0; !sp_he&&i<3; i++) {
-	   sp_he = gethostbyname(sp_name);
-	   }
-
-	   return sp_he ? *(long *) *sp_he->h_addr_list : -1;
-	   }
-	   }
-	   return inet_addr(sp_name);
-
-	 */
-
-
+	struct addrinfo hints = {
+		.ai_family = AF_INET,
+		.ai_socktype = SOCK_STREAM
+	};
 	struct addrinfo *result;
-	char hostname[NI_MAXHOST];
-	int error;
+	int error = getaddrinfo(host, NULL, &hints, &result);
 
-	if (error = getaddrinfo(sp_name, NULL, NULL, &result))
-	{
-		fprintf(stderr, "error using getaddrinfo on '%s': %s\n", sp_name, gai_strerror(error));
-		return NULL;
+	if (error) {
+		fprintf(stderr, "getaddrinfo %s: %s\n", host, gai_strerror(error));
+		return -1;
 	}
 
-	if (result)
-	{
-		return(result->ai_addr);
-
-		// Not reached
-		if (error = getnameinfo(result->ai_addr, sizeof(struct sockaddr), hostname, sizeof(hostname), NULL,0,0))
-		{
-			fprintf(stderr, "error using getnameinfo on %s: %s\n", sp_name, gai_strerror(error));
-		}
-	}
+	memcpy(address, result->ai_addr, sizeof(*address));
+	address->sin_port = htons(port);
+	freeaddrinfo(result);
+	return 0;
 }
 
 int connect_socket(const char *host, int port, const char *source)
 {
+	struct sockaddr_in here = { .sin_family = AF_INET };
+	struct sockaddr_in there;
 	int sock;
-	int one = 1;
-	struct sockaddr_in here, there, *socktmp;
 
-	memset(&here, 0, sizeof(here));
-	memset(&there, 0, sizeof(there));
-
-	if (source) {
-		memcpy(&here, getaddrbyany(source), sizeof(here));
-	} else {
-		here.sin_addr.s_addr = INADDR_ANY;
-		here.sin_family = AF_INET;
-	}
-
-	here.sin_port = 0;
-
-	socktmp = (struct sockaddr_in *)getaddrbyany(host);
-	if (socktmp == NULL)	/* This will block if it's not a dotted quad */
-	{
-		printf("Couldn't resolve %s\n", host);
+	if (port < 1 || port > 65535) {
+		errno = EINVAL;
 		return -1;
 	}
 
-	there.sin_family = AF_INET;
-	memcpy(&there, socktmp, sizeof(there));
-	there.sin_port = htons(port);
+	if ((source && resolve_ipv4(source, 0, &here) < 0) ||
+	    resolve_ipv4(host, port, &there) < 0)
+		return -1;
 
-	if ((sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == -1) {
-		perror("socket");
-		sleep(CONNECT_TIMEOUT);
-		return (-1);
-	}
-	/*
-	   if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (void *)&one, sizeof(one)) == -1)
-	   {
-	   perror("setsockopt()");
-	   return -1;
-	   }
-	 */
-	if (bind(sock, (struct sockaddr *) &here, sizeof(here)) == -1) {
-		perror("bind");
-		sleep(CONNECT_TIMEOUT);
-		close(sock);
-		return (-1);
-	}
+	sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (sock < 0)
+		return -1;
 
-	if (pth_connect(sock, (struct sockaddr *) &there, sizeof(there)) == -1) {
-		perror("connect");
-		sleep(CONNECT_TIMEOUT);
+	if (bind(sock, (struct sockaddr *)&here, sizeof(here)) < 0 ||
+	    pth_connect(sock, (struct sockaddr *)&there, sizeof(there)) < 0) {
+		int error = errno;
 		close(sock);
-		return (-1);
+		errno = error;
+		return -1;
 	}
 
 	return sock;
 }
 
+int socket_send_all(int fd, const void *buffer, size_t length)
+{
+	const char *remaining = buffer;
+
+	while (length > 0) {
+		ssize_t written = pth_send(fd, remaining, length, MSG_NOSIGNAL);
+
+		if (written < 0 && errno == EINTR)
+			continue;
+
+		if (written <= 0) {
+			if (written == 0)
+				errno = EPIPE;
+			return -1;
+		}
+
+		remaining += written;
+		length -= written;
+	}
+
+	return 0;
+}
+
 int xfer_data(int s1, int s2)
 {
-	char *buffer;
-	int read, written;
+	char buffer[PACKET_BUFFER_SIZE];
+	ssize_t count;
 
-#ifdef DEBUG
-	printf("xfer %d->%d\n", s1, s2);
-#endif
+	do {
+		count = pth_recv(s1, buffer, sizeof(buffer), 0);
+	} while (count < 0 && errno == EINTR);
 
-	if (!(buffer = (char *)malloc(PACKET_BUFFER_SIZE))) {
-		perror("malloc()");
+	if (count <= 0 || socket_send_all(s2, buffer, count) < 0)
 		return -1;
-	}
 
-	read = pth_recv(s1, buffer, PACKET_BUFFER_SIZE, MSG_NOSIGNAL);
-	if (read == 0) {
-#ifdef DEBUG
-		printf("socket closed\n");
-#endif
-		free(buffer);
-		return -1;
-	}
-	if (read == -1) {
-		perror("recv()");
-		free(buffer);
-		return -1;
-	} 
-
-	written = pth_send(s2, buffer, read, MSG_NOSIGNAL);
-
-	if (written == 0) {
-		printf("no bytes written\n");
-		free(buffer);
-		return -1;
-	} 
-	if (written == -1) {
-		perror("send()");
-		free(buffer);
-		return -1;
-	}
-	if (written != read) {
-		printf("read %d only wrote %d\n", read, written);
-		free(buffer);
-		return -1;
-	}
-
-#ifdef DEBUG
-	printf("wrote %d bytes\n", written);
-#endif
-
-	if (written < PACKET_BUFFER_SIZE) {
-		buffer[written] = 0;
 #ifdef DUMP_OUTPUT
-		if (!strncmp(buffer, "RCPT TO:", 8))
-			printf("%s", buffer);
-		else {
-			printf("%s", buffer);
-		}
+	fwrite(buffer, 1, count, stdout);
 #endif
-
 #ifdef FLOG
-		if (flog) 
-			fputs(buffer, flog);
+	if (flog)
+		fwrite(buffer, 1, count, flog);
 #endif
-	}
 
-
-
-	free(buffer);
-	return written;
+	return (int)count;
 }
 
 int link_sockets(int s1, int s2)
 {
-	fd_set readset, writeset, errorset;
-	struct timeval tv;
-	int result;
+	int status = -1;
+	int highest = s1 > s2 ? s1 : s2;
 
-
-	for (;;) {
-		FD_ZERO(&readset);
-		FD_ZERO(&writeset);
-
-		FD_SET(s1, &readset);
-		FD_SET(s1, &writeset);
-		FD_SET(s1, &errorset);
-
-		FD_SET(s2, &readset);
-		FD_SET(s2, &writeset);
-		FD_SET(s2, &errorset);
-
-		tv.tv_sec = IDLE_TIMEOUT;
-		tv.tv_usec = 0;
-
-		result = pth_select((s1>s2?s1:s2)+1, &readset, /* writeset, errorset, */ NULL, NULL, &tv);
-
-		if (!result) {
-			printf("timeout in link_sockets()\n");
-			close(s1);
-			close(s2);
-			return 0;
-		}
-
-		if (FD_ISSET(s1, &readset)) {
-			if (xfer_data(s1, s2) == -1) {
-				close(s1);
-				close(s2);
-				return -1;
-			}
-		} /* else */
-		if (FD_ISSET(s2, &readset)) {
-			if (xfer_data(s2, s1) == -1) {
-				close(s1);
-				close(s2);
-				return -1;
-			}
-		}
+	if (s1 < 0 || s2 < 0 || highest >= FD_SETSIZE) {
+		errno = EINVAL;
+		goto close_sockets;
 	}
 
-}
+	for (;;) {
+		fd_set readset;
+		struct timeval timeout = { .tv_sec = IDLE_TIMEOUT };
+		int ready;
 
+		FD_ZERO(&readset);
+		FD_SET(s1, &readset);
+		FD_SET(s2, &readset);
+
+		ready = pth_select(highest + 1, &readset, NULL, NULL, &timeout);
+		if (ready < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (ready == 0) {
+			status = 0;
+			break;
+		}
+
+		if ((FD_ISSET(s1, &readset) && xfer_data(s1, s2) < 0) ||
+		    (FD_ISSET(s2, &readset) && xfer_data(s2, s1) < 0))
+			break;
+	}
+
+close_sockets:
+	{
+		int error = errno;
+
+		if (s1 >= 0)
+			close(s1);
+		if (s2 >= 0 && s2 != s1)
+			close(s2);
+		errno = error;
+	}
+	return status;
+}

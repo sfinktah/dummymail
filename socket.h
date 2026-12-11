@@ -25,4 +25,4 @@
 extern int connect_socket(const char *host, int port, const char *source);
 extern int xfer_data(int s1, int s2);
 extern int link_sockets(int s1, int s2);
-extern struct sockaddr *getaddrbyany(const char *sp_name);
+extern int socket_send_all(int fd, const void *buffer, size_t length);

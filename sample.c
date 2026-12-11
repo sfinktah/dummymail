@@ -4,6 +4,7 @@
 
 #include        <netdb.h>
 #include        <netinet/in.h>
+#include        <arpa/inet.h>
 #include        <sys/types.h>
 #include        <sys/socket.h>
 #include        <stdio.h>
@@ -12,6 +13,7 @@
 #include        <pthread.h>
 #include        <string.h>
 #include        <errno.h>
+#include        <stdint.h>
 
 #include <pth.h>
 #include "test_common.h"
@@ -55,7 +57,8 @@ int lastoff;
 
 FILE *flog;
 
-char *get_proxy();
+char *get_proxy(void);
+int get_proxies(void);
 void add_offender(unsigned long ip, char *spam);
 
 
@@ -66,7 +69,7 @@ static void *handler(void *_arg)
     struct sockaddr_in here, there;
 
     int nret;
-    int fd = (int) _arg;
+    int fd = (int)(intptr_t)_arg;
     int attempt;
     time_t now;
     char *proxy;
@@ -78,7 +81,7 @@ static void *handler(void *_arg)
 */
 
     struct sockaddr_in peer;
-    int len = sizeof(struct sockaddr_in);
+    socklen_t len = sizeof(struct sockaddr_in);
 
     if (getpeername(fd, (struct sockaddr *) &peer, &len) == 0) {
 	printf("Connection received from %s\n", inet_ntoa(peer.sin_addr));
@@ -89,7 +92,7 @@ static void *handler(void *_arg)
 
 	if (!(proxy = get_proxy())) {
 	    puts("No proxies!");
-	    return NULL;
+	    break;
 	}
 
 	proxy = "192.168.1.1";
@@ -104,7 +107,7 @@ static void *handler(void *_arg)
 		printf("link_sockets() failed\n");
 #endif
 	    }
-	    break;
+	    return NULL;
 	}
     }
 
@@ -130,52 +133,44 @@ static void *ticker(void *_arg)
     }
 }
 
-void add_proxy(char *proxy, int port)
+static void add_proxy(const char *host)
 {
-    int i;
+    struct in_addr address;
 
-    for (i = 0; i < MAX_PROXIES; i++) {
-	if (!proxies[i].port) {
-	    proxies[i].port = port;
-	    strncpy(proxies[i].ip, proxy, 15);
-	    proxies[i].ip[15] = 0;
-	    break;
-	}
-    }
+    if (no_proxies >= MAX_PROXIES || inet_pton(AF_INET, host, &address) != 1)
+        return;
 
-    // puts(proxy);
+    strcpy(proxies[no_proxies].ip, host);
+    proxies[no_proxies++].port = 80;
 }
 
 void add_offender(unsigned long ip, char *spam)
 {
+    struct offenderstruct *offender;
+    char *copy;
     int i;
 
+    if (!ip)
+        return;
+
+    copy = spam ? strdup(spam) : NULL;
+    if (spam && !copy)
+        return;
+
     for (i = 0; i < MAX_OFFENDERS; i++) {
-	if (offenders[i].ip == ip) {
-	    if (offenders[i].spam)
-		free(offenders[i].spam);
-	    offenders[i].spam = spam ? strdup(spam) : NULL;
-	    offenders[i].count++;
-
-	    return;
-	}
+        if (offenders[i].ip == ip) {
+            offender = &offenders[i];
+            free(offender->spam);
+            offender->spam = copy;
+            offender->count++;
+            return;
+        }
     }
 
-    offenders[lastoff].ip = ip;
-    offenders[lastoff].spam = spam ? strdup(spam) : NULL;
-
-
-    if (++lastoff > MAX_OFFENDERS)
-	lastoff = 0;
-
-    /* Clear record */
-
-    if (offenders[lastoff].ip) {
-	offenders[lastoff].ip = offenders[lastoff].count = 0;
-	if (offenders[lastoff].spam)
-	    free(offenders[lastoff].spam);
-    }
-
+    offender = &offenders[lastoff];
+    free(offender->spam);
+    *offender = (struct offenderstruct) { .ip = ip, .count = 1, .spam = copy };
+    lastoff = (lastoff + 1) % MAX_OFFENDERS;
 }
 
 #define MAX_OUTPUT 4096
@@ -219,48 +214,43 @@ char *get_httpd_data(char *input)
 
 }
 
-char *get_proxy()
+char *get_proxy(void)
 {
-    if (++last_proxy_used >= no_proxies)
-	last_proxy_used = 0;
+    char *proxy;
 
-    return proxies[last_proxy_used].ip;
+    if (!no_proxies)
+        return NULL;
+
+    proxy = proxies[last_proxy_used].ip;
+    last_proxy_used = (last_proxy_used + 1) % no_proxies;
+    return proxy;
 }
 
-int get_proxies()
+int get_proxies(void)
 {
-    char *proxy_page;
-    char *proxy_ptr;
-    char *p;
-    char *tok, *tokptr;
-    int proxies;
+    char *page = get_url(PROXY_URL);
+    char *saveptr;
+    char *entry;
+
+    if (!page) {
+        printf("couldn't get proxy list\n");
+        return -1;
+    }
 
     last_proxy_used = 0;
     no_proxies = 0;
+    for (entry = strtok_r(page, "\r\n", &saveptr); entry;
+         entry = strtok_r(NULL, "\r\n", &saveptr)) {
+        char *port = strrchr(entry, ':');
 
-    proxy_ptr = proxy_page = get_url(PROXY_URL);
-    if (!proxy_page) {
-	printf("couldn't get proxy list\n");
-	return -1;
+        if (port && strcmp(port + 1, "80") == 0) {
+            *port = '\0';
+            add_proxy(entry);
+        }
     }
 
-    tok = strtok_r(proxy_page, "\n", &tokptr);
-    while (tok) {
-	while (*tok == 13 || *tok == 10)
-	    tok++;
-
-	if ((p = strstr(tok, ":80"))) {
-	    *p = 0;
-	    add_proxy(tok, 80);
-	    no_proxies++;
-	}
-
-	tok = strtok_r(NULL, "\n", &tokptr);
-    }
-
-    free(proxy_page);
+    free(page);
     return 0;
-
 }
 
 int basic_init()
@@ -297,7 +287,7 @@ int basic_init()
 #define MAXREQLINE 1024
 static void *httpd(void *_arg)
 {
-    int fd = (int) ((long) _arg);
+    int fd = (int)(intptr_t)_arg;
     char caLine[MAXREQLINE];
     char str[5192];
     char *httpd_data;
@@ -312,6 +302,7 @@ static void *httpd(void *_arg)
 	n = pth_readline(fd, caLine, MAXREQLINE);
 	if (n < 0) {
 	    fprintf(stderr, "read error: errno=%d\n", errno);
+	    free(httpd_data);
 	    close(fd);
 	    return NULL;
 	}
@@ -336,7 +327,7 @@ static void *httpd(void *_arg)
 		"Content-type: text/plain\r\n" "\r\n%s\r\n", httpd_data);
 
 	free(httpd_data);
-	pth_write(fd, str, strlen(str));
+	socket_send_all(fd, str, strlen(str));
     }
 
     /* close connection and let thread die */
@@ -352,7 +343,7 @@ static void *httpd_accept(void *_arg)
     struct sockaddr_in sar;
     struct protoent *pe;
     struct sockaddr_in peer_addr;
-    int peer_len;
+    socklen_t peer_len;
     int sa, sw;
     int port;
     int one = 1;
@@ -390,7 +381,8 @@ static void *httpd_accept(void *_arg)
     for (;;) {
 	peer_len = sizeof(peer_addr);
 	sw = pth_accept(sa, (struct sockaddr *) &peer_addr, &peer_len);
-	pth_spawn(attr, httpd, (void *) sw);
+	if (sw >= 0 && !pth_spawn(attr, httpd, (void *)(intptr_t)sw))
+	    close(sw);
     }
 }
 
@@ -401,17 +393,14 @@ int main(int argc, char *argv[])
     struct sockaddr_in sar;
     struct protoent *pe;
     struct sockaddr_in peer_addr;
-    int peer_len;
+    socklen_t peer_len;
     int sa, sw;
     int port;
     int one = 1;
 
-    if (basic_init() == -1)
-	return -1;
+    if (!pth_init() || basic_init() == -1)
+        return -1;
 
-    /* PTH STARTS HERE */
-
-    pth_init();
     signal(SIGPIPE, SIG_IGN);
 
     /* Spawn the ticker */
@@ -458,6 +447,7 @@ int main(int argc, char *argv[])
     for (;;) {
 	peer_len = sizeof(peer_addr);
 	sw = pth_accept(sa, (struct sockaddr *) &peer_addr, &peer_len);
-	pth_spawn(attr, handler, (void *) sw);
+	if (sw >= 0 && !pth_spawn(attr, handler, (void *)(intptr_t)sw))
+	    close(sw);
     }
 }
