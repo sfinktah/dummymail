@@ -30,7 +30,12 @@
 
 #define GREETING "220 mail Service Ready\r\n"
 #define BUSY "421 Too many connections, please try again later\r\n"
-#define MAX_THREADS FD_SETSIZE 
+#ifndef SMTP_CONNECTION_LIMIT
+#define SMTP_CONNECTION_LIMIT FD_SETSIZE
+#endif
+#ifndef SMTP_LOAD_LIMIT
+#define SMTP_LOAD_LIMIT 5
+#endif
 #define MAX_LINE 4096
 #ifndef SMTP_IDLE_SECONDS
 #define SMTP_IDLE_SECONDS 300
@@ -43,37 +48,33 @@
 #endif
 static int threads;
 static uint64_t messages, connections;
+static pth_attr_t handler_attributes;
 
-int basic_init()
+static void basic_init(void)
 {
 	unsigned long required = FD_SETSIZE;
 	struct rlimit rlim;
 
-	getrlimit(RLIMIT_NOFILE, &rlim);
-	printf("Maximum filehandles was set to soft:%i hard:%i\n", (int)(rlim.rlim_max), (int)(rlim.rlim_cur));
-
-	if (rlim.rlim_max < required)
-		rlim.rlim_max = required;
-	if (rlim.rlim_cur < required)
-		rlim.rlim_cur = required;
-
-	if (setrlimit(RLIMIT_NOFILE, &rlim) != 0)
-		perror("setrlimit");
-
-	getrlimit(RLIMIT_NOFILE, &rlim);
-	printf("Now set to %i/%i\n", (int)(rlim.rlim_max), (int)rlim.rlim_cur);
+	if (getrlimit(RLIMIT_NOFILE, &rlim) == 0) {
+		if (rlim.rlim_max < required)
+			rlim.rlim_max = required;
+		if (rlim.rlim_cur < required)
+			rlim.rlim_cur = required;
+		if (setrlimit(RLIMIT_NOFILE, &rlim) != 0)
+			perror("setrlimit");
+	} else {
+		perror("getrlimit");
+	}
 
 #ifdef RBL
 	printf("Resolving barracudanetworks...\n");
 	rbl_init(NULL);                                                                                                                                                                                                                                    
 #endif
 
-	return 0;
 }
 
 static void *smtpd_handler(void *_arg)
 {
-	double load[3];
 	pth_event_t timeout = NULL;
 	struct smtp_deadline deadline;
 	struct smtp_state state = {.deadline = &deadline};
@@ -81,23 +82,25 @@ static void *smtpd_handler(void *_arg)
 	struct smtp_reader reader = {0};
 	int fd = (int)(intptr_t)_arg;
 	char remote[NI_MAXHOST];
-	threads++;
-	if (smtp_peer_address(fd, remote, sizeof(remote)) != 0) {
-		close(fd);
-		threads--;
-		return NULL;
-	}
+	if (smtp_peer_address(fd, remote, sizeof(remote)) != 0)
+		goto done;
 	state.szRemoteIp = remote;
 	connections++;
 
-	getloadavg(load, 10);
-	if (load[1] > 5) {
-		smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, NULL);
-		close(fd);
+	if (smtp_deadline_init(&deadline, SMTP_SESSION_SECONDS) != 0)
+		goto done;
+	timeout = smtp_deadline_event(&deadline);
+	if (!timeout)
+		goto done;
 
-		threads --;                                                                                                                                                
-		return NULL;
+#if SMTP_LOAD_LIMIT > 0
+	double load[3];
+	if (getloadavg(load, sizeof(load) / sizeof(load[0])) >= 2 && load[1] > SMTP_LOAD_LIMIT) {
+		if (smtp_deadline_begin_idle(&deadline, 1) == 0)
+			(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, timeout);
+		goto done;
 	}
+#endif
 
 	printf("Connection Received: %16s %d\n", state.szRemoteIp, state.nRblResult);
 #ifdef RBL
@@ -105,10 +108,7 @@ static void *smtpd_handler(void *_arg)
 	printf("RBL says: %i\n", state.nRblResult);
 #endif
 
-	if (smtp_deadline_init(&deadline, SMTP_SESSION_SECONDS) != 0)
-		goto done;
-	timeout = smtp_deadline_event(&deadline);
-	if (!timeout || smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, timeout) != 0)
+	if (smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, timeout) != 0)
 		goto done;
 
 	for (;;) {
@@ -154,28 +154,42 @@ static void *smtpd_handler(void *_arg)
 done:
 	if (timeout)
 		pth_event_free(timeout, PTH_FREE_ALL);
-
-#ifdef MEGADEBUG
-	printf("[%s] Ending Session\n", state.szRemoteIp);
-#endif
-
 	smtp_reset_message(&state);
-
-
 	close(fd);
-	threads --;
+	threads--;
 	return NULL;
 }
 
 
 struct listener {
+	struct Address address;
 	int fd;
 	struct listener *next;
 };
 
-static int bind_listener(const struct Address *address, void *context)
+static int add_listener(const struct Address *address, void *context)
 {
 	struct listener **listeners = context;
+	struct listener *listener = malloc(sizeof(*listener));
+	if (!listener)
+		return -1;
+	*listener = (struct listener){.address = *address, .fd = -1, .next = *listeners};
+	*listeners = listener;
+	return 0;
+}
+
+static int has_ipv4_listener(const struct listener *list, int port)
+{
+	for (const struct listener *entry = list; entry; entry = entry->next) {
+		if (entry->address.port == port && !strchr(entry->address.ip, ':'))
+			return 1;
+	}
+	return 0;
+}
+
+static int bind_listener(struct listener *listener, const struct listener *list)
+{
+	const struct Address *address = &listener->address;
 	char service[6];
 	snprintf(service, sizeof(service), "%u", (unsigned)address->port);
 	const struct addrinfo hints = {
@@ -197,8 +211,17 @@ static int bind_listener(const struct Address *address, void *context)
 		fd = socket(ip->ai_family, SOCK_STREAM | SOCK_CLOEXEC, ip->ai_protocol);
 		if (fd < 0)
 			continue;
+		if (fd >= FD_SETSIZE) {
+			close(fd);
+			fd = -1;
+			errno = EMFILE;
+			break;
+		}
+		int split_wildcard = ip->ai_family == AF_INET6 &&
+		    IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *)ip->ai_addr)->sin6_addr) &&
+		    has_ipv4_listener(list, address->port);
 		if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
-		    (ip->ai_family != AF_INET6 ||
+		    (!split_wildcard ||
 		     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0) &&
 		    bind(fd, ip->ai_addr, ip->ai_addrlen) == 0)
 			break;
@@ -210,21 +233,16 @@ static int bind_listener(const struct Address *address, void *context)
 		fprintf(stderr, "Could not bind %s:%s\n", address->ip, service);
 		return -1;
 	}
-	struct listener *listener = malloc(sizeof(*listener));
-	if (!listener) {
-		close(fd);
-		return -1;
-	}
-	*listener = (struct listener){.fd = fd, .next = *listeners};
-	*listeners = listener;
+	listener->fd = fd;
 	return 0;
 }
 
-static void close_listeners(struct listener *list)
+static void release_listeners(struct listener *list, int close_sockets)
 {
 	while (list) {
 		struct listener *next = list->next;
-		close(list->fd);
+		if (close_sockets && list->fd >= 0)
+			close(list->fd);
 		free(list);
 		list = next;
 	}
@@ -233,12 +251,6 @@ static void close_listeners(struct listener *list)
 static void *generic_accept(void *argument)
 {
 	int listener = (int)(intptr_t)argument;
-	pth_attr_t attr = pth_attr_new();
-	if (!attr)
-		return NULL;
-	pth_attr_set(attr, PTH_ATTR_NAME, "smtpd_handler");
-	pth_attr_set(attr, PTH_ATTR_STACK_SIZE, 64 * 1024);
-	pth_attr_set(attr, PTH_ATTR_JOINABLE, FALSE);
 
 	for (;;) {
 		int fd = pth_accept(listener, NULL, NULL);
@@ -253,16 +265,23 @@ static void *generic_accept(void *argument)
 			close(fd);
 			continue;
 		}
-		if (threads >= MAX_THREADS) {
-			/* An overloaded listener cannot wait for the peer to read a reply. */
-			(void)send(fd, BUSY, sizeof(BUSY) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (threads >= SMTP_CONNECTION_LIMIT) {
+			pth_event_t timeout = pth_event(PTH_EVENT_TIME, pth_timeout(0, 100000));
+			if (timeout) {
+				(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, timeout);
+				pth_event_free(timeout, PTH_FREE_ALL);
+			}
 			close(fd);
 			continue;
 		}
-		if (!pth_spawn(attr, smtpd_handler, (void *)(intptr_t)fd))
+		threads++;
+		if (!pth_spawn(handler_attributes, smtpd_handler, (void *)(intptr_t)fd)) {
+			threads--;
 			close(fd);
+		}
 	}
 }
+
 int main(int argc, char *argv[])
 {
 	const char *config_argument = NULL;
@@ -287,11 +306,16 @@ int main(int argc, char *argv[])
 	}
 	basic_init();
 	struct listener *listeners = NULL;
-	int status = for_each_listener(config, bind_listener, &listeners);
+	int status = for_each_listener(config, add_listener, &listeners);
 	free(config);
 	if (status != 0 || !listeners) {
 		fprintf(stderr, "Failed to configure SMTP listeners\n");
 		goto failed;
+	}
+
+	for (struct listener *listener = listeners; listener; listener = listener->next) {
+		if (bind_listener(listener, listeners) != 0)
+			goto failed;
 	}
 
 	if (smtp_drop_privileges(8, 8) != 0) {
@@ -309,12 +333,18 @@ int main(int argc, char *argv[])
 	signal(SIGPIPE, SIG_IGN);
 
 	pth_attr_t attributes = pth_attr_new();
-	if (!attributes) {
-		perror("listener attributes");
+	handler_attributes = pth_attr_new();
+	if (!attributes || !handler_attributes ||
+	    !pth_attr_set(attributes, PTH_ATTR_NAME, "generic_accept") ||
+	    !pth_attr_set(attributes, PTH_ATTR_JOINABLE, FALSE) ||
+	    !pth_attr_set(handler_attributes, PTH_ATTR_NAME, "smtpd_handler") ||
+	    !pth_attr_set(handler_attributes, PTH_ATTR_STACK_SIZE, 64 * 1024) ||
+	    !pth_attr_set(handler_attributes, PTH_ATTR_JOINABLE, FALSE)) {
+		if (attributes)
+			pth_attr_destroy(attributes);
+		perror("SMTP thread attributes");
 		goto failed;
 	}
-	pth_attr_set(attributes, PTH_ATTR_NAME, "generic_accept");
-	pth_attr_set(attributes, PTH_ATTR_JOINABLE, FALSE);
 	for (struct listener *listener = listeners; listener; listener = listener->next) {
 		if (listen(listener->fd, 10) != 0 ||
 		    !pth_spawn(attributes, generic_accept, (void *)(intptr_t)listener->fd)) {
@@ -324,6 +354,7 @@ int main(int argc, char *argv[])
 		}
 	}
 	pth_attr_destroy(attributes);
+	release_listeners(listeners, 0);
 
 	for (;;) {
 		pth_sleep(60);
@@ -334,6 +365,8 @@ int main(int argc, char *argv[])
 	}
 
 failed:
-	close_listeners(listeners);
+	if (handler_attributes)
+		pth_attr_destroy(handler_attributes);
+	release_listeners(listeners, 1);
 	return EXIT_FAILURE;
 }
