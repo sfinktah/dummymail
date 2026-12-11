@@ -89,14 +89,13 @@ static void *smtpd_handler(void *_arg)
 {
 	double load[3];
 	pth_event_t timeout;
-	struct smtp_state state;
+	struct smtp_state state = {0};
 	char caLine[MAX_LINE];
 	char str[1024];
-	char *Output = NULL;
+	const char *output;
 	int fd = (int)((long)_arg);
 	int n;
-	int ret;
-#ifdef RBL
+	#ifdef RBL
 	int rbl_result = 0;
 #endif
 	int len = sizeof(struct sockaddr_in);
@@ -119,20 +118,6 @@ static void *smtpd_handler(void *_arg)
 	}
 
 	connections ++;
-
-	state.szFrom = 
-		state.szTo =
-		state.szData = 
-		state.szUser =
-		state.szHost =
-		state.szMessage = NULL;
-	state.nRblResult = 0;
-
-	// state.szHost = strdup(inet_ntoa(peer.sin_addr));
-	state.nState =  0;
-	state.nMessageLen = 0;
-	// state.nMemLen = 0;
-
 
 	getloadavg(load, 10);
 	if (load[1] > 5) {
@@ -195,38 +180,16 @@ static void *smtpd_handler(void *_arg)
 			printf("[%s] << %s", state.szRemoteIp, caLine);
 #endif
 
-		ret = SmtpProcessInput(&state, caLine);
-		if (ret == -1) break;
-		if (ret == 0) continue;
-		// if (state.nState == SMTP_IN_DATA) continue;
-
-		Output = SmtpStateChange(&state);
-		if (Output) {
-			n = pth_send(fd, Output, strlen(Output), MSG_NOSIGNAL);
+		output = smtp_process_line(&state, caLine, deliver_message);
+		if (output) {
+			n = pth_send(fd, output, strlen(output), MSG_NOSIGNAL);
+			if (n <= 0)
+				break;
+			if (state.nState == SMTP_DOT && strncmp(output, "250 ", 4) == 0)
+				messages++;
 		}
-
-		if (state.nState == SMTP_QUIT) break;
-		if (state.nState == SMTP_DOT) {
-			messages ++;
-			deliver_message(&state);
-		}
-
-
-		if (!Output) continue;
-#ifdef MEGADEBUG
-		printf("[%s] >> %s", state.szRemoteIp, Output);
-#endif
-
-		FREE(Output);
-
-		if (n == 0) {
-			printf("no bytes written\n");
+		if (state.nState == SMTP_QUIT)
 			break;
-		}
-		if (n == -1) {
-			perror("send()");
-			break;
-		}
 
 	}
 
@@ -234,13 +197,8 @@ static void *smtpd_handler(void *_arg)
 	printf("[%s] Ending Session\n", state.szRemoteIp);
 #endif
 
-	if (Output) FREE(Output); 
-	if (state.szFrom) FREE(state.szFrom);
-	if (state.szTo) FREE(state.szTo);
-	if (state.szUser) FREE(state.szUser);
-	// if (state.szHost) FREE(state.szHost);
-	if (state.szMessage) FREE(state.szMessage);
-	FREE(state.szRemoteIp);
+	smtp_reset_message(&state);
+	free((void *)state.szRemoteIp);
 
 
 	close(fd);

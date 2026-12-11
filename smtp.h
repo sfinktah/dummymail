@@ -3,6 +3,8 @@
 #ifndef KHFHVMIJFLDIJIRJ
 #define KHFHVMIJFLDIJIRJ
 
+#include <stddef.h>
+
 #define FREE(x) {if (x) {free(x); x=NULL;}}
 
 #define SMTP_START				0
@@ -38,20 +40,34 @@
 */
 
 
-struct smtp_state {
-	int	nState;
-	char *szTo;
-	char *szFrom;
-	char *szMessage;
-	char *szData;
-	char *szRemoteIp;
-	char *szUser, *szHost;
-	int nMessageLen;
-	int nRblResult;
-//	int nMemLen;
+/* One SMTP session can carry multiple independent mail transactions. */
+enum smtp_phase {
+    SMTP_AWAIT_HELO,
+    SMTP_AWAIT_MAIL,
+    SMTP_AWAIT_RCPT,
+    SMTP_AWAIT_DATA,
+    SMTP_RECEIVING_DATA
 };
 
-extern int SmtpProcessInput(struct smtp_state *state, char *Input);
-extern char *SmtpStateChange(struct smtp_state * state);
+#define SMTP_RECIPIENT_MAX 64
+
+struct smtp_state {
+    enum smtp_phase phase;
+    int nState;
+    char *szTo;
+    char *szFrom;
+    char *szMessage;
+    const char *szRemoteIp;
+    char szUser[SMTP_RECIPIENT_MAX + 1];
+    char szHost[SMTP_RECIPIENT_MAX + 1];
+    size_t nMessageLen;
+    int message_error;
+    int nRblResult;
+};
+
+typedef int (*smtp_delivery_fn)(const struct smtp_state *);
+
+const char *smtp_process_line(struct smtp_state *state, char *line, smtp_delivery_fn deliver);
+void smtp_reset_message(struct smtp_state *state);
 
 #endif

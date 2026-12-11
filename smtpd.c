@@ -11,26 +11,14 @@
 #include <stdarg.h>
 #include <string.h>
 #include <ctype.h>
+#include <strings.h>
 
 #include "smtp.h"
 #include "snprintf.h"
 
 
-#define DEBUG
 #define MACHINE_NAME "mail"
 #define MAX_MESSAGE_SIZE (1024 * 1024)
-
-
-/* Internal Definitions. Do not change */
-
-#define STATE state->nState
-#define DATA state->szData
-// #define VIRET(y,x) {*Data = Input + x; while (*Data[0] == 32) (*Data)++; return y;}
-#define VIRET(y,x) {*Data = Input + x; return y;}
-
-/* End Internal Definitions. */
-
-
 
 
 int exists(char *filename) {
@@ -149,13 +137,13 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 	int         count = 0, user_count = 0;
 	char        *c, *domain, *separator;
 	int         file_found = 0;
-	char        vdir[96];
+	char        vdir[2 * SMTP_RECIPIENT_MAX + 2];
 	static char *rfc822_specials = "()<>@,;:\\\"[]";
 	FILE        *exist_file;
 
 	/* first we validate the name portion (name@domain) */
 	for (c = address;  *c;  c++) {
-		*c = tolower(*c);
+		*c = tolower((unsigned char)*c);
 		if (*c == '\"' && (c == address || *(c - 1) == '.' || *(c - 1) == 
 					'\"')) {
 			while (*++c) {
@@ -183,7 +171,7 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 	if (!*(domain = ++c)) return 0;
 	{
 		do {
-			*c = tolower(*c);
+			*c = tolower((unsigned char)*c);
 			if (*c == '.') {
 				// If the domain name starts with or has two periods (.) then it's wrong.
 				if (c == domain || *(c - 1) == '.') return 0;
@@ -201,11 +189,9 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 	// We should be in the working directory /var/spool/virtual/
 
 	// Override x.y.z.spamtrak.org to be spamtrak.org
-	puts(domain);
 	char *p = strstr(domain, "spamtrak.org");
 	if (p != NULL) {
 		// But only if there isn't already a directory that matches (so we can bonuce .x.y.z.spamtrka.org
-		printf("Checking directory: %s - %s\n", domain, exists(domain) ? "exists" : "doesn't exist");
 		if (!exists(domain)) {
 			domain = p;
 		}
@@ -230,15 +216,13 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 
 	// File-Found will be false from init at this point
 	if (!file_found) {
-		snprintf(vdir, 96, "/var/spool/virtual/%s/%s", domain, address);
+		snprintf(vdir, sizeof(vdir), "%s/%s", domain, address);
 
-		puts(vdir);
 		if (exists(vdir)) {
 			file_found = 1;
 		} else
 		{
-			snprintf(vdir, 96, "/var/spool/virtual/%s/%%", domain);	/* Wildcard domain? */
-			puts(vdir);
+			snprintf(vdir, sizeof(vdir), "%s/%%", domain);	/* Wildcard domain? */
 
 //           S_ISREG(m)  is it a regular file?
 //
@@ -269,330 +253,157 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 }
 
 
-/* Validate Input: Process a line of SMTP conversation */
-/* Returns: New current stage of SMTP conversation */
-/*          or -1 on error. */
-
-int ValidateInput(struct smtp_state * state, char *Input, char **Data)
+void smtp_reset_message(struct smtp_state *state)
 {
-	int i, len;
-
-	/* Only take one line. */
-
-	len = strlen(Input);
-
-	for (i=0; i<len; i++)
-		if (Input[i] == 10 || Input[i] == 13) {
-#ifdef TABDEBUG
-			printf("Truncated line at position %i of %i\n", i, len);
-#endif
-			Input[i] = 0;
-			break;
-		}
-
-	/* Check from termination message data via '.' */
-	if (STATE == SMTP_IN_DATA || STATE == SMTP_DATA) {
-		if (!strncasecmp(Input, ".", 1) && strlen(Input) == 1)  {
-			VIRET(SMTP_DOT, 1);
-		} 
-		
-//		else if (state && state->szMessage && strlen(state->szMessage) > MAX_MESSAGE_SIZE) {		/* Very slow comparison due to strlen(), should change to size counter */
-//			VIRET(SMTP_DOT, -1);
-//		}
-		else VIRET(SMTP_IN_DATA, 0);
-	} else {
-		/* Check for standard [minimal] SMTP commands */
-		if (!strncasecmp(Input, "EHLO", 4)) 				VIRET(SMTP_HELO, 4)	  /* Pretend to be ESTMP compliant - as if */
-		if (!strncasecmp(Input, "HELO", 4)) 				VIRET(SMTP_HELO, 4)
-		else if (!strncasecmp(Input, "VRFY ", 5)) 			VIRET(SMTP_VRFY, 5)
-		else if (!strncasecmp(Input, "MAIL FROM:", 10)) 	VIRET(SMTP_MAIL_FROM, 10)
-		else if (!strncasecmp(Input, "RCPT TO:", 8)) 		VIRET(SMTP_RCPT_TO, 8)
-		else if (!strncasecmp(Input, "DATA", 4)) 			VIRET(SMTP_DATA, 4)
-		else if (!strncasecmp(Input, "RSET", 4)) 			VIRET(SMTP_RSET, 4)
-		else if (!strncasecmp(Input, "QUIT", 4)) 			VIRET(SMTP_QUIT, 4)
-
-		else VIRET(SMTP_UNKNOWN, 0);
-	}
-
-	return -1;
+    FREE(state->szFrom);
+    FREE(state->szTo);
+    FREE(state->szMessage);
+    state->szUser[0] = '\0';
+    state->szHost[0] = '\0';
+    state->nMessageLen = 0;
+    state->message_error = 0;
+    if (state->phase != SMTP_AWAIT_HELO)
+        state->phase = SMTP_AWAIT_MAIL;
 }
 
-
-/* Strip Email: Return email address contained inside '<' and '>' */
-/* Returns: New pointer to NULL terminated email address, or original pointer on error */
-/* WARNING: DESTROYS INPUT BUFFER */
-char *strip_email(char *in)			
+static char *skip_spaces(char *text)
 {
-	char *lt, *gt, *i;
-	char *p;
-
-	printf("strip_email('%s')                \n", in);
-
-	lt = strrchr(in, '<');
-	if (!lt) goto trim;
-
-	gt = strchr(lt, '>');
-	if (!gt) goto trim;
-
-	*gt = 0;
-
-	p = lt + 1;
-	while (*p) {
-		*p = tolower(*p);
-		p ++;
-	}
-
-	return lt + 1;
-
-trim:
-	p = in;
-
-	while (*p && *p == ' ') p ++;
-
-	lt = p;
-	while (*p) {
-		*p = tolower(*p);
-		p ++;
-	}
-
-	return lt;
+    return text + strspn(text, " \t");
 }
 
-
-/* Smtp State Change: Issue Daemon Response Message based on new current state */
-/* Return: NULL terminated response to send to socket */
-/* 			or NULL pointer on error */
-char *SmtpStateChange(struct smtp_state * state)
+static int command_is(const char *line, const char *command)
 {
-#define OUTPUT_SIZE 1500
-#define SMTP_HELO_DOMAIN "mail.com"
-#define SSC_ERROR return FREE(Output), NULL
-
-	char *Output = NULL;
-	char *ExtraData;
-	char *szTmp, szTmp2, *szUser, *szHost;
-	int i;
-
-	switch (state->nState) {
-
-		case SMTP_HELO:
-			asprintf(&Output, "250 %s Pleased to meet you %s\r\n", MACHINE_NAME, DATA); 
-			break;
-
-		case SMTP_RSET:
-
-			if (state->szFrom) FREE(state->szFrom);
-			if (state->szTo) FREE(state->szTo);
-			if (state->szMessage) FREE(state->szMessage);
-
-			asprintf(&Output, "250 2.0.0 Reset state\r\n");
-
-			break;
-
-			/* Automatically terminate bounce email messages (anti-RFC behaviour) */
-			/* (This is to reduce load from bounced UCE with forged SMTP FROM fields */
-
-		case SMTP_MAIL_FROM:
-			if (state->szFrom) FREE(state->szFrom);
-			state->szFrom = strdup(strip_email(DATA));
-
-			/*
-			   if (!*state->szFrom || 
-			   !strncmp(state->szFrom, "postmaster@", 11) ||
-			   !strncmp(state->szFrom, "mailer-daemon@", 14) ||
-			   !strncmp(state->szFrom, "mdaemon@", 8)
-			   )
-			   asprintf(&Output, "553 5.0.0 Invalid address (UCE Bounce Protection)\r\n");
-			   else
-			   */
-			asprintf(&Output, "250 2.1.0 Sender ok\r\n");
-
-			break;
-
-
-		case SMTP_RCPT_TO:
-			/* DEBUG: Perform random User Unknown reply for load testing 
-			   if (rand() & 0x2)
-			   asprintf(&Output, "550 5.1.1 User unknown\r\n");
-			   else
-			   */
-
-			/* Only accept single recipient */
-			/* (This is to reduce incidents of spam. Hopefully sending mail server will be smart enough */
-			/*  to cope if this was a valid attempt at CC/BCC */
-			if (state->szTo) {
-				asprintf(&Output, "550 5.1.2 Too Many Recipients\r\n");
-				break;
-			}
-
-			szTmp = strdup(strip_email(DATA));
-			szUser = strdup(szTmp);	// lazy malloc()
-			// szHost = strdup(szTmp);	// Maybe this will fix crashed 24/12/08 // removed again 24th
-
-			char *p;
-			p=strchr(szUser, '@');
-			if (p) {
-				szHost = p+1;
-				*p = 0;
-			} else {
-				szHost = NULL;
-				#ifdef DEBUG
-
-				printf("szHost is NULL! szHost: '%s'\nszFrom: '%s'\nszUser: '%s'\nDATA: '%s'\n", state->szFrom, szHost, szUser, DATA);
-				#endif
-
-				FREE(szTmp);
-				FREE(szUser);
-				asprintf(&Output, "553 5.0.0 Invalid Address\r\n");
-				break;
-
-			}
-
-			#ifdef DEBUG
-			printf("szTmp: '%s'\nszHost: '%s'\nszUser: '%s'\nDATA: '%s'\n", szTmp, szHost, szUser, DATA);
-			#endif
-
-			/* Duplicate email address and check for validity */
-
-			if (strlen(szTmp) > 64 || (i=spc_email_isvalid(szTmp, szUser, szHost)) == 0) {
-				FREE(szTmp);
-				FREE(szUser);
-				// FREE(szHost);
-				asprintf(&Output, "553 5.0.0 Invalid Address\r\n");
-				break;
-			}
-
-
-			if (i == -1) {
-				//FREE(szTmp);
-				//szTmp=strdup("i");
-				strcpy(szTmp, "i");
-				state->szTo = szTmp;
-				
-				// pth_sleep(30);	/* 30 seconds I think that should be */
-				// asprintf(&Output, "450 4.0.0 Spammer suck - Invalid Address ... (made u wait for it but) ... \r\n");
-				asprintf(&Output, "550 2.0.0 Spammer suck\r\n");
-				break;
-				
-
-				/* Instead, lets pretend we accept this address, but SLOW DOWN */
-				//
-				
-
-
-			}
-
-
-			/* Store TO address if valid */
-
-			if (state->szUser) FREE(state->szUser);
-			state->szUser = szUser;
-			// if (state->szHost) FREE(state->szHost);
-			state->szHost = szHost;
-			if (state->szTo) FREE(state->szTo);
-			state->szTo = szTmp;
-
-			asprintf(&Output, "250 2.1.5 Recipient ok\r\n");
-			break;
-
-		case SMTP_DATA:
-			asprintf(&Output, "354 Enter mail, end with \".\" on a line by itself\r\n");
-			break;
-
-		case SMTP_DOT:
-			asprintf(&Output, "250 2.0.0 %x Message accepted for delivery\r\n", rand());
-			break;
-
-		case SMTP_QUIT:
-			asprintf(&Output, "221 2.0.0 %s closing connection\r\n", MACHINE_NAME);
-			break;
-
-
-			/* Accumulate message text if in SMTP DATA state */
-		case SMTP_IN_DATA:
-			{
-				char *p;
-				int nDataLen;
-				int bPretend = 0;
-
-				if (state->szMessage) {
-					if (state->nMessageLen < (MAX_MESSAGE_SIZE + 8192)) {
-						nDataLen = strlen(DATA);
-						asprintf(&p, "%s\n%s", state->szMessage, DATA);		/* Add next line of data to szMessage */
-						state->nMessageLen += (nDataLen + 1);
-					} else {
-						bPretend = 1;
-						/* How did we get here, this message is too big! */
-						/* Lets just pretend we're receiving it and truncate :-p */
-					}
-				}
-				else {
-					asprintf(&p, "%s", DATA);
-				}
-
-				if (!bPretend) {
-					FREE(state->szMessage);
-					state->szMessage = p;
-				}
-			}
-
-			break;
-
-			/* Ignore any other non-essential commands */
-		case SMTP_UNKNOWN:
-		case SMTP_VRFY:
-		default:
-			asprintf(&Output, "500 5.5.1 Command unrecognized \"%s\"\r\n", DATA);
-	}
-
-	/* Return output */
-	return Output;
-
-#ifdef DEBUG
-	if (Output)
-		printf("%s", Output);
-#endif
+    size_t length = strlen(command);
+    return strncasecmp(line, command, length) == 0 &&
+        (line[length] == '\0' || line[length] == ' ' || line[length] == '\t');
 }
 
-/* Smtp Process Input: Process line of input, and adjust state structure accordingly */
-/* Returns:
-   -1           Calling process should terminate socket;
-   0            Calling process should do nothing (continue to read data)
-   1            Calling process should send data now stored in PerIoData.Buffer
-   */
-int SmtpProcessInput(struct smtp_state *state, char *Input)
+static char *mailbox_argument(char *text)
 {
-
-	char *Data;
-
-	int nCode;
-	int nInputLength;
-
-	if (!Input) 
-		return -1;
-
-	/* Get new state */
-	nCode = ValidateInput(state, Input, &state->szData);
-
-	/* Check for errors */
-	if (nCode == -1)
-		return -1;		// At present, this will never return -1
-
-	/* Make new state official (store in struct)*/
-	STATE = nCode;
-
-	/* Return success */
-	return 1;
+    text = skip_spaces(text);
+    if (*text == '<') {
+        char *end = strrchr(++text, '>');
+        if (!end || *skip_spaces(end + 1))
+            return NULL;
+        *end = '\0';
+    } else {
+        if (!*text)
+            return NULL;
+        char *end = text + strcspn(text, " \t");
+        if (*skip_spaces(end))
+            return NULL;
+        *end = '\0';
+    }
+    return text;
 }
 
-/*
-   char *GetFromAddress()
-   {
-   return "cjl@nt4.com";
-   }
+static const char *store_recipient(struct smtp_state *state, char *address)
+{
+    if (state->phase == SMTP_AWAIT_DATA)
+        return "550 5.1.2 Too many recipients\r\n";
+    if (state->phase != SMTP_AWAIT_RCPT)
+        return "503 5.5.1 Need MAIL FROM first\r\n";
 
-   char *GetMessage()
-   {
-   return "This is a message";
-   }
-   */
+    char *path = mailbox_argument(address);
+    char *separator = path ? strchr(path, '@') : NULL;
+    if (!separator || !validst(path) || strlen(path) > SMTP_RECIPIENT_MAX)
+        return "553 5.1.3 Invalid recipient address\r\n";
+
+    size_t user_length = separator - path;
+    memcpy(state->szUser, path, user_length);
+    state->szUser[user_length] = '\0';
+    strcpy(state->szHost, separator + 1);
+    int valid = spc_email_isvalid(path, state->szUser, state->szHost);
+    if (valid == 0)
+        return "553 5.1.3 Invalid recipient address\r\n";
+    if (valid < 0)
+        return "550 5.1.1 Recipient unknown\r\n";
+
+    state->szTo = strdup(path);
+    if (!state->szTo)
+        return "451 4.3.0 Temporary server error\r\n";
+    state->phase = SMTP_AWAIT_DATA;
+    return "250 2.1.5 Recipient ok\r\n";
+}
+
+static const char *finish_message(struct smtp_state *state, smtp_delivery_fn deliver)
+{
+    state->nState = SMTP_DOT;
+    const char *result = "451 4.3.0 Temporary delivery failure\r\n";
+    if (!state->message_error && deliver && deliver(state) == 0)
+        result = "250 2.0.0 Message accepted for delivery\r\n";
+    smtp_reset_message(state);
+    return result;
+}
+
+static void append_message_line(struct smtp_state *state, const char *line)
+{
+    if (*line == '.')
+        line++;
+    if (state->message_error || state->nMessageLen >= MAX_MESSAGE_SIZE)
+        return;
+    size_t length = strlen(line);
+    char *message = realloc(state->szMessage, state->nMessageLen + length + 2);
+    if (!message) {
+        state->message_error = 1;
+        return;
+    }
+    memcpy(message + state->nMessageLen, line, length);
+    state->nMessageLen += length;
+    message[state->nMessageLen++] = '\n';
+    message[state->nMessageLen] = '\0';
+    state->szMessage = message;
+}
+
+const char *smtp_process_line(struct smtp_state *state, char *line, smtp_delivery_fn deliver)
+{
+    line[strcspn(line, "\r\n")] = '\0';
+    state->nState = SMTP_UNKNOWN;
+
+    if (state->phase == SMTP_RECEIVING_DATA) {
+        if (strcmp(line, ".") == 0)
+            return finish_message(state, deliver);
+        append_message_line(state, line);
+        return NULL;
+    }
+
+    if (command_is(line, "HELO") || command_is(line, "EHLO")) {
+        if (!*skip_spaces(line + 4))
+            return "501 5.5.2 Missing greeting argument\r\n";
+        smtp_reset_message(state);
+        state->phase = SMTP_AWAIT_MAIL;
+        return "250 " MACHINE_NAME "\r\n";
+    }
+    if (strcasecmp(line, "QUIT") == 0) {
+        state->nState = SMTP_QUIT;
+        return "221 2.0.0 " MACHINE_NAME " closing connection\r\n";
+    }
+    if (strcasecmp(line, "NOOP") == 0)
+        return "250 2.0.0 OK\r\n";
+    if (strcasecmp(line, "RSET") == 0) {
+        smtp_reset_message(state);
+        return "250 2.0.0 Reset state\r\n";
+    }
+    if (strncasecmp(line, "MAIL FROM:", 10) == 0) {
+        if (state->phase == SMTP_AWAIT_HELO)
+            return "503 5.5.1 Need HELO first\r\n";
+        char *path = mailbox_argument(line + 10);
+        if (!path)
+            return "501 5.5.2 Invalid sender address\r\n";
+        smtp_reset_message(state);
+        state->szFrom = strdup(path);
+        if (!state->szFrom)
+            return "451 4.3.0 Temporary server error\r\n";
+        state->phase = SMTP_AWAIT_RCPT;
+        return "250 2.1.0 Sender ok\r\n";
+    }
+    if (strncasecmp(line, "RCPT TO:", 8) == 0)
+        return store_recipient(state, line + 8);
+    if (strcasecmp(line, "DATA") == 0) {
+        if (state->phase != SMTP_AWAIT_DATA)
+            return "503 5.5.1 Need RCPT TO first\r\n";
+        state->phase = SMTP_RECEIVING_DATA;
+        return "354 Enter mail, end with a dot on a line by itself\r\n";
+    }
+    return "500 5.5.1 Command unrecognized\r\n";
+}
