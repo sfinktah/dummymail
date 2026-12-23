@@ -26,8 +26,9 @@ def command(sock, file, line, expected):
 
 
 @contextmanager
-def session(host, port, expect=b"220"):
-    with socket.create_connection((host, port), timeout=3) as sock:
+def session(host, port, expect=b"220", source=None):
+    bind = (source, 0) if source else None
+    with socket.create_connection((host, port), timeout=4, source_address=bind) as sock:
         with sock.makefile("rb") as file:
             receive(file, expect)
             yield sock, file
@@ -149,15 +150,59 @@ def check_handlers(host, port, domain):
         send_message(second, file, b"slot reused")
 
 
-def check_cleanup(proc, host, port, mailbox):
+def check_eviction(host, port, ipv6_port):
+    # A failed delivery and NOOP do not protect the oldest session. The
+    # source limit applies even when the two addresses differ in octet three.
+    with session("::1", ipv6_port) as other, session(host, port) as first, \
+            session(host, port, source="127.0.1.2") as second:
+        command(*first, b"EHLO localhost", b"250")
+        begin_message(*first, b"unavailable")
+        send_message(*first, b"failed delivery", b"451")
+        with session(host, port, b"421"):
+            pass
+        time.sleep(1.1)
+        command(*first, b"NOOP", b"250")
+        with session(host, port) as replacement:
+            assert first[1].readline() == b""
+            command(*other, b"QUIT", b"221")
+            command(*second, b"QUIT", b"221")
+            command(*replacement, b"QUIT", b"221")
+
+    # Global pressure skips the oldest successful sender, even after RSET.
+    with session(host, port) as sender, session("::1", ipv6_port) as oldest, \
+            session(host, port) as younger:
+        command(*sender, b"EHLO localhost", b"250")
+        begin_message(*sender)
+        send_message(*sender, b"protected delivery")
+        command(*sender, b"RSET", b"250")
+        command(*oldest, b"EHLO localhost", b"250")
+        begin_message(*oldest)
+        oldest[0].sendall(b"Subject: unfinished\r\n\r\npartial body\r\n")
+        time.sleep(1.1)
+        with session(host, port, source="127.1.0.1") as replacement:
+            assert oldest[1].readline() == b""
+            command(*sender, b"QUIT", b"221")
+            command(*younger, b"QUIT", b"221")
+            command(*replacement, b"QUIT", b"221")
+
+
+def check_cleanup(proc, host, port, ipv6_port, mailbox):
     fd_dir = f"/proc/{proc.pid}/fd"
     baseline = len(os.listdir(fd_dir))
 
-    # The test daemon has exactly two slots.
+    check_eviction(host, port, ipv6_port)
+    wait_for_descriptors(proc, baseline)
+    assert b"partial body" not in mailbox.read_bytes()
+
+    # Two slots per source and three total, shared across both listeners.
     with session(host, port) as (first, first_file):
         with session(host, port) as (second, second_file):
             with session(host, port, expect=b"421"):
                 pass
+            with session("::1", ipv6_port) as (third, third_file):
+                with session("::1", ipv6_port, expect=b"421"):
+                    pass
+                command(third, third_file, b"QUIT", b"221")
             command(first, first_file, b"QUIT", b"221")
             command(second, second_file, b"QUIT", b"221")
     wait_for_descriptors(proc, baseline)
@@ -229,7 +274,7 @@ def main():
                 check_transactions(host, ipv4_port, ipv6_port, mailbox)
                 check_aliases(host, ipv4_port, alias_mailbox, root)
                 if not standard:
-                    check_cleanup(proc, host, ipv4_port, mailbox)
+                    check_cleanup(proc, host, ipv4_port, ipv6_port, mailbox)
                     check_handlers(host, ipv4_port, domain)
             except BaseException:
                 log.seek(0)

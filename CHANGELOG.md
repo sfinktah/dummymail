@@ -1,5 +1,11 @@
 # dummymail changelog
 
+## 1.0.3 — Limit SMTP sessions by network and replace the oldest eligible connection
+
+Set `SMTP_CONNECTION_LIMIT` to 512 across listeners and `SMTP_SOURCE_LIMIT` to 8 per IPv4 /16 or IPv6 /64. `SMTP_IPV4_PREFIX` and `SMTP_IPV6_PREFIX` control the grouping.
+
+When full, the daemon replaces the oldest session without a successful delivery after `SMTP_EVICTION_GRACE_SECONDS` (60 by default). At the source limit it considers only that network. If all candidates are protected, the newcomer receives `421`. `SMTP_BUSY_TIMEOUT_US` bounds the reply wait at 100,000 microseconds by default.
+
 ## 1.0.2 — Limit concurrent executable mailbox deliveries
 
 Reserve a slot before creating temporary input. `SMTP_HANDLER_LIMIT` defaults to 8 across the daemon. Excess executable deliveries receive `451` while ordinary mailbox delivery continues.

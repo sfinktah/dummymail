@@ -31,7 +31,22 @@
 #define GREETING "220 mail Service Ready\r\n"
 #define BUSY "421 Too many connections, please try again later\r\n"
 #ifndef SMTP_CONNECTION_LIMIT
-#define SMTP_CONNECTION_LIMIT FD_SETSIZE
+#define SMTP_CONNECTION_LIMIT 512
+#endif
+#ifndef SMTP_EVICTION_GRACE_SECONDS
+#define SMTP_EVICTION_GRACE_SECONDS 60
+#endif
+#ifndef SMTP_IPV4_PREFIX
+#define SMTP_IPV4_PREFIX 16
+#endif
+#ifndef SMTP_IPV6_PREFIX
+#define SMTP_IPV6_PREFIX 64
+#endif
+#ifndef SMTP_BUSY_TIMEOUT_US
+#define SMTP_BUSY_TIMEOUT_US 100000
+#endif
+#ifndef SMTP_SOURCE_LIMIT
+#define SMTP_SOURCE_LIMIT 8
 #endif
 #ifndef SMTP_LOAD_LIMIT
 #define SMTP_LOAD_LIMIT 5
@@ -47,6 +62,117 @@
 #define SMTP_TRANSACTION_SECONDS 600
 #endif
 static int threads;
+
+_Static_assert(SMTP_CONNECTION_LIMIT > 0 && SMTP_CONNECTION_LIMIT <= FD_SETSIZE,
+               "invalid SMTP_CONNECTION_LIMIT");
+_Static_assert(SMTP_SOURCE_LIMIT > 0 && SMTP_EVICTION_GRACE_SECONDS >= 0,
+               "invalid SMTP source limit or eviction grace");
+_Static_assert(SMTP_IPV4_PREFIX >= 0 && SMTP_IPV4_PREFIX <= 32 &&
+               SMTP_IPV6_PREFIX >= 0 && SMTP_IPV6_PREFIX <= 128, "invalid source prefix");
+
+struct source_key {
+	sa_family_t family;
+	unsigned char prefix[16];
+};
+
+/* One slot per fiber, shared by all listeners. Family zero marks a free slot. */
+struct session_slot {
+	struct source_key source;
+	struct timespec opened;
+	struct smtp_deadline deadline;
+	int fd;
+	bool delivered;
+	enum { STARTING, SERVING, REPLACING } status;
+};
+static struct session_slot sessions[SMTP_CONNECTION_LIMIT];
+
+static int source_key(const struct sockaddr_storage *peer, struct source_key *key)
+{
+	const unsigned char *bytes;
+	unsigned bits = SMTP_IPV4_PREFIX;
+	key->family = AF_INET;
+	if (peer->ss_family == AF_INET) {
+		bytes = (const unsigned char *)&((const struct sockaddr_in *)peer)->sin_addr;
+	} else if (peer->ss_family == AF_INET6) {
+		const struct in6_addr *ip = &((const struct sockaddr_in6 *)peer)->sin6_addr;
+		if (IN6_IS_ADDR_V4MAPPED(ip)) {
+			bytes = ip->s6_addr + 12;
+		} else {
+			key->family = AF_INET6;
+			bits = SMTP_IPV6_PREFIX;
+			bytes = ip->s6_addr;
+		}
+	} else {
+		return -1;
+	}
+	memcpy(key->prefix, bytes, bits / 8);
+	if (bits % 8)
+		key->prefix[bits / 8] = bytes[bits / 8] & (0xff << (8 - bits % 8));
+	return 0;
+}
+
+static bool earlier(struct timespec a, struct timespec b)
+{
+	return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
+
+static struct session_slot *reserve_session(int fd, const struct sockaddr_storage *peer)
+{
+	struct source_key key = {0};
+	struct timespec now;
+	if (source_key(peer, &key) || clock_gettime(CLOCK_MONOTONIC, &now))
+		return NULL;
+
+	struct timespec cutoff = now;
+	cutoff.tv_sec -= SMTP_EVICTION_GRACE_SECONDS;
+	struct session_slot *available = NULL, *oldest = NULL, *local = NULL;
+	int count = 0;
+	for (int i = 0; i < SMTP_CONNECTION_LIMIT; i++) {
+		struct session_slot *slot = &sessions[i];
+		if (!slot->source.family) {
+			available = slot;
+			continue;
+		}
+		bool same = slot->source.family == key.family &&
+		    !memcmp(slot->source.prefix, key.prefix, sizeof(key.prefix));
+		if (same)
+			count++;
+		if (slot->status != SERVING || slot->delivered || earlier(cutoff, slot->opened))
+			continue;
+		if (!oldest || earlier(slot->opened, oldest->opened))
+			oldest = slot;
+		if (same && (!local || earlier(slot->opened, local->opened)))
+			local = slot;
+	}
+
+	/* At the source cap only a replacement in that same prefix can help. */
+	struct session_slot *slot = count >= SMTP_SOURCE_LIMIT ? local :
+	                            (available ? available : oldest);
+	if (!slot)
+		return NULL;
+	if (slot->source.family) {
+		/* Wake socket waits and expire any handler wait. The owning fiber
+		   closes its own fd and frees the message before taking the new fd. */
+		slot->status = REPLACING;
+		slot->deadline.session_end = now;
+		shutdown(slot->fd, SHUT_RDWR);
+	} else {
+		slot->status = STARTING;
+		threads++;
+	}
+	slot->fd = fd;
+	slot->source = key;
+	slot->opened = now;
+	return slot;
+}
+
+static void release_session(struct session_slot *slot)
+{
+	close(slot->fd);
+	slot->source.family = 0;
+	threads--;
+}
+
 static uint64_t messages, connections;
 static pth_attr_t handler_attributes;
 
@@ -73,30 +199,30 @@ static void basic_init(void)
 
 }
 
-static void *smtpd_handler(void *_arg)
+static void serve_session(struct session_slot *slot)
 {
 	pth_event_t timeout = NULL;
-	struct smtp_deadline deadline;
-	struct smtp_state state = {.deadline = &deadline};
+	struct smtp_deadline *deadline = &slot->deadline;
+	struct smtp_state state = {.deadline = deadline};
 	char caLine[MAX_LINE];
 	struct smtp_reader reader = {0};
-	int fd = (int)(intptr_t)_arg;
+	int fd = slot->fd;
 	char remote[NI_MAXHOST];
 	if (smtp_peer_address(fd, remote, sizeof(remote)) != 0)
 		goto done;
 	state.szRemoteIp = remote;
 	connections++;
 
-	if (smtp_deadline_init(&deadline, SMTP_SESSION_SECONDS) != 0)
+	if (smtp_deadline_init(deadline, SMTP_SESSION_SECONDS) != 0)
 		goto done;
-	timeout = smtp_deadline_event(&deadline);
+	timeout = smtp_deadline_event(deadline);
 	if (!timeout)
 		goto done;
 
 #if SMTP_LOAD_LIMIT > 0
 	double load[3];
 	if (getloadavg(load, sizeof(load) / sizeof(load[0])) >= 2 && load[1] > SMTP_LOAD_LIMIT) {
-		if (smtp_deadline_begin_idle(&deadline, 1) == 0)
+		if (smtp_deadline_begin_idle(deadline, 1) == 0)
 			(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, timeout);
 		goto done;
 	}
@@ -112,23 +238,27 @@ static void *smtpd_handler(void *_arg)
 		goto done;
 
 	for (;;) {
-		if (smtp_deadline_begin_idle(&deadline, SMTP_IDLE_SECONDS) != 0)
+		if (smtp_deadline_begin_idle(deadline, SMTP_IDLE_SECONDS) != 0)
 			break;
 
 		size_t length;
 		enum smtp_line_result result =
 			smtp_read_line(&reader, fd, caLine, sizeof(caLine), &length, timeout);
-		smtp_deadline_end_idle(&deadline);
+		smtp_deadline_end_idle(deadline);
 
 		const char *output;
 		if (result == SMTP_LINE_OK) {
 			output = smtp_process_line(&state, caLine, length, deliver_message);
 			if (state.nState == SMTP_MAIL_FROM &&
-			    smtp_deadline_begin_transaction(&deadline, SMTP_TRANSACTION_SECONDS) != 0)
+			    smtp_deadline_begin_transaction(deadline, SMTP_TRANSACTION_SECONDS) != 0)
 				break;
 			if (state.nState == SMTP_HELO || state.nState == SMTP_RSET ||
 			    (state.phase == SMTP_AWAIT_MAIL && state.nState != SMTP_DOT))
-				smtp_deadline_end_transaction(&deadline);
+				smtp_deadline_end_transaction(deadline);
+			if (state.nState == SMTP_DOT && output && strncmp(output, "250 ", 4) == 0) {
+				slot->delivered = true;
+				messages++;
+			}
 		} else if (result == SMTP_LINE_INVALID || result == SMTP_LINE_TOO_LONG) {
 			if (state.phase == SMTP_RECEIVING_DATA) {
 				smtp_discard_data(&state, result == SMTP_LINE_TOO_LONG ?
@@ -142,11 +272,8 @@ static void *smtpd_handler(void *_arg)
 
 		if (output && smtp_write_all(fd, output, strlen(output), timeout) != 0)
 			break;
-		if (result == SMTP_LINE_OK && state.nState == SMTP_DOT &&
-		    output && strncmp(output, "250 ", 4) == 0)
-			messages++;
 		if (result == SMTP_LINE_OK && state.nState == SMTP_DOT)
-			smtp_deadline_end_transaction(&deadline);
+			smtp_deadline_end_transaction(deadline);
 		if (state.nState == SMTP_QUIT)
 			break;
 	}
@@ -155,8 +282,21 @@ done:
 	if (timeout)
 		pth_event_free(timeout, PTH_FREE_ALL);
 	smtp_reset_message(&state);
-	close(fd);
-	threads--;
+}
+
+static void *smtpd_handler(void *arg)
+{
+	struct session_slot *slot = arg;
+	for (;;) {
+		int fd = slot->fd;
+		slot->status = SERVING;
+		slot->delivered = false;
+		serve_session(slot);
+		if (slot->status != REPLACING)
+			break;
+		close(fd);
+	}
+	release_session(slot);
 	return NULL;
 }
 
@@ -253,7 +393,9 @@ static void *generic_accept(void *argument)
 	int listener = (int)(intptr_t)argument;
 
 	for (;;) {
-		int fd = pth_accept(listener, NULL, NULL);
+		struct sockaddr_storage peer;
+		socklen_t size = sizeof(peer);
+		int fd = pth_accept(listener, (struct sockaddr *)&peer, &size);
 		if (fd < 0) {
 			if (errno != EINTR) {
 				perror("accept");
@@ -265,8 +407,10 @@ static void *generic_accept(void *argument)
 			close(fd);
 			continue;
 		}
-		if (threads >= SMTP_CONNECTION_LIMIT) {
-			pth_event_t timeout = pth_event(PTH_EVENT_TIME, pth_timeout(0, 100000));
+		struct session_slot *slot = reserve_session(fd, &peer);
+		if (!slot) {
+			pth_event_t timeout = pth_event(PTH_EVENT_TIME,
+			    pth_timeout(SMTP_BUSY_TIMEOUT_US / 1000000, SMTP_BUSY_TIMEOUT_US % 1000000));
 			if (timeout) {
 				(void)smtp_write_all(fd, BUSY, sizeof(BUSY) - 1, timeout);
 				pth_event_free(timeout, PTH_FREE_ALL);
@@ -274,12 +418,10 @@ static void *generic_accept(void *argument)
 			close(fd);
 			continue;
 		}
-		threads++;
-		if (!pth_spawn(handler_attributes, smtpd_handler, (void *)(intptr_t)fd)) {
-			threads--;
-			close(fd);
-		}
+		if (slot->status == STARTING && !pth_spawn(handler_attributes, smtpd_handler, slot))
+			release_session(slot);
 	}
+	return NULL;
 }
 
 int main(int argc, char *argv[])

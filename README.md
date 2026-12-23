@@ -16,8 +16,18 @@ All listeners share the following compile-time defaults. Override them with `-D`
 
 | Define | Default | Meaning |
 | --- | ---: | --- |
+| `SMTP_CONNECTION_LIMIT` | 512 | Total sessions across listeners |
+| `SMTP_SOURCE_LIMIT` | 8 | Sessions per network prefix |
+| `SMTP_IPV4_PREFIX` | 16 | IPv4 network bits, including IPv4-mapped peers |
+| `SMTP_IPV6_PREFIX` | 64 | IPv6 network bits |
+| `SMTP_EVICTION_GRACE_SECONDS` | 60 | Minimum connection age for eviction |
 | `SMTP_HANDLER_LIMIT` | 8 | Concurrent executable deliveries |
+| `SMTP_BUSY_TIMEOUT_US` | 100000 | Microseconds allowed to send a capacity rejection |
 | `RBL_TIMEOUT_SECONDS` | 20 | UDP lookup timeout |
+
+When a new connection needs a slot, the daemon closes the oldest session that has reached the grace period and has never successfully delivered mail. At the source limit, only sessions in the incoming network prefix qualify. At the global limit alone, any prefix qualifies. If no session qualifies, the new connection receives `421`.
+
+Age runs from acceptance, regardless of activity. A successful delivery protects the connection from eviction even after RSET. Normal deadlines still apply. Eviction discards unfinished DATA and expires pending handler waits. Independent relays within one prefix share the same allowance.
 
 At most 8 executable deliveries run concurrently (`SMTP_HANDLER_LIMIT`). When all slots are busy, executable delivery returns `451` after DATA so the sender can retry. Ordinary mailbox delivery can continue.
 
