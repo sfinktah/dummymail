@@ -21,10 +21,6 @@ int main(void)
     check_parsed_address("ordinary@example.test", "ordinary");
     check_parsed_address("\"mailbox\"@example.test", "\"mailbox\"");
 
-    char role[] = "postmaster@example.test";
-    char user[65] = "";
-    char host[65] = "";
-    assert(spc_email_isvalid(role, user, host) == 1);
-    assert(strcmp(role, "postmaster@example.test") == 0);
+    check_parsed_address("postmaster@example.test", "postmaster");
     return 0;
 }

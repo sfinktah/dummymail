@@ -34,7 +34,7 @@ int main(void)
     const char *domains[] = {"spamtrak.org", "isolated.spamtrak.org", "example.test"};
     const char *mailboxes[] = {
         "spamtrak.org/%", "spamtrak.org/sfinktah", "isolated.spamtrak.org/inbox",
-        "example.test/%",
+        "example.test/%", "isolated.spamtrak.org/postmaster",
     };
     char spool[] = "/tmp/dummymail-wildcard-XXXXXX";
     int cwd = open(".", O_RDONLY | O_DIRECTORY);
@@ -55,7 +55,12 @@ int main(void)
     check_route("other@isolated.spamtrak.org", NULL, NULL);
     check_route("other@example.test", "example.test", "other");
     check_route("other@branch.example.test", NULL, NULL);
-    check_route("abuse@other.test", "other.test", "abuse");
+    check_route("abuse@other.test", NULL, NULL);
+    check_route("postmaster@isolated.spamtrak.org", "isolated.spamtrak.org", "postmaster");
+    check_route("abuse@isolated.spamtrak.org", NULL, NULL);
+    check_route("xmasterx@isolated.spamtrak.org", NULL, NULL);
+    check_route("xabusex@isolated.spamtrak.org", NULL, NULL);
+    check_route("abuse@branch.spamtrak.org", "spamtrak.org", "abuse");
 
     for (size_t i = 0; i < sizeof(mailboxes) / sizeof(*mailboxes); i++)
         assert(unlink(mailboxes[i]) == 0);

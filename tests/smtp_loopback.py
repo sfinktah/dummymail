@@ -71,7 +71,8 @@ def check_transactions(host, ipv4_port, ipv6_port, mailbox):
     with session(host, ipv4_port) as (sock, file):
         command(sock, file, b"EHLO localhost", b"250")
         command(sock, file, b"MAIL FROM:<sender@example.test>", b"250")
-        command(sock, file, b"RCPT TO:<missing@example.test>", b"550")
+        for missing in (b"missing", b"postmaster", b"abuse", b"xmasterx", b"xabusex"):
+            command(sock, file, b"RCPT TO:<" + missing + b"@example.test>", b"550")
         command(sock, file, b"RCPT TO:<inbox@example.test>", b"250")
         command(sock, file, b"DATA", b"354")
         send_message(sock, file, b"first message")

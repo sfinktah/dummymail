@@ -12,6 +12,8 @@ A line containing only a dot ends DATA. The daemon then tries to persist the mes
 
 ## Virtual mailbox routing
 
+Every recipient, including postmaster and abuse, needs an existing mailbox or a domain with a `%` catch-all.
+
 SpamTrak subdomains without a virtual domain directory use the `spamtrak.org` directory. The `%` entry there allows recipients without an existing mailbox. Delivery uses the recipient's mailbox name.
 
 A mailbox alias can point to an existing regular, non-executable file in the virtual spool or the system mail spool. Delivery failures identify the attempted route and the failing operation on `stderr`.

@@ -1,0 +1,23 @@
+# dummymail changelog
+
+## 1.0.0 — Require a mailbox or catch-all for every recipient
+
+Removed the exception for local parts containing `master` or `abuse`. Unknown recipients receive `550` unless a `%` catch-all applies. Existing role mailboxes still work.
+
+## Earlier work
+
+The following version numbers were assigned retrospectively to the changes committed on 2026-12-11. The commit IDs identify the original revisions. These versions had no release tags.
+
+| Version | Commit | Change |
+| --- | --- | --- |
+| 0.9.10 | `dd7b789` | Restore delivery through mailbox symlinks and log failures while preserving `%` routing. |
+| 0.9.9 | `5884161` | Release SMTP connection resources and verify loopback lifecycles. |
+| 0.9.8 | `24ec911` | Bound SMTP DATA and reject incomplete messages explicitly (1 MiB limit). |
+| 0.9.7 | `22c24b5` | Explain SMTP DATA acceptance and local testing. |
+| 0.9.6 | `91ac283` | Enforce monotonic SMTP session and transaction deadlines. |
+| 0.9.5 | `a9700f8` | Verify daemon privileges before accepting and identify IPv6 peers. |
+| 0.9.4 | `6963f32` | Frame complete SMTP lines and send complete replies. |
+| 0.9.3 | `17d7ddc` | Bound startup configuration and sample I/O. |
+| 0.9.2 | `4a1eaa4` | Acknowledge SMTP messages after delivery and isolate transactions. |
+| 0.9.1 | `b37240a` | Preserve SMTP recipient string termination. |
+| 0.9.0 | `16a3141` | Add a GNU Pth build and test harness. |

@@ -206,12 +206,6 @@ int spc_email_isvalid(char *address, char *user, char *host) {
 
 	/* Isolate the local part only while validating the mailbox. */
 	*separator = '\0';
-	if (strstr(address, "master") ||
-			strstr(address, "abuse"))
-	{
-		*separator = '@';
-		return 1;
-	}
 
 	// File-Found will be false from init at this point
 	if (!file_found) {
