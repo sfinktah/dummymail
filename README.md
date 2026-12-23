@@ -10,6 +10,16 @@ A connection starts with the server greeting. The client sends HELO or EHLO, the
 
 A line containing only a dot ends DATA. The daemon then tries to persist the message to the mailbox or hand it to the configured delivery program. The final `250` acknowledges successful delivery. A temporary delivery failure receives `451`, and an over-limit message receives `552`. If the connection closes or expires before the final reply, the sending server may retry. The default deadlines are five minutes for the next input line, ten minutes for one mail transaction, and thirty minutes for the whole connection.
 
+## Capacity and retries
+
+All listeners share the following compile-time defaults. Override them with `-D` flags in `DEFS` and rebuild from clean objects.
+
+| Define | Default | Meaning |
+| --- | ---: | --- |
+| `RBL_TIMEOUT_SECONDS` | 20 | UDP lookup timeout |
+
+With `-DRBL`, the daemon resolves the server name at startup. Each IPv4 lookup uses a connected UDP socket with a configurable GNU Pth timeout of 20 seconds by default. The local parser accepts direct A answers and recognizes negative SOA replies. Failed or unsupported lookups record `-1` and allow SMTP to continue.
+
 ## Virtual mailbox routing
 
 Every recipient, including postmaster and abuse, needs an existing mailbox or a domain with a `%` catch-all.

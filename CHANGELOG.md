@@ -1,5 +1,9 @@
 # dummymail changelog
 
+## 1.0.1 — Validate RBL replies and bound GNU Pth UDP waits
+
+Connected each UDP socket to its server. The local DNS parser checks packet bounds, transaction ID and question. `RBL_TIMEOUT_SECONDS` defaults to 20. Failed lookups record `-1` and let SMTP continue.
+
 ## 1.0.0 — Require a mailbox or catch-all for every recipient
 
 Removed the exception for local parts containing `master` or `abuse`. Unknown recipients receive `550` unless a `%` catch-all applies. Existing role mailboxes still work.

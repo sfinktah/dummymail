@@ -1,320 +1,146 @@
-#include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <time.h>
-
+#include "rbl.h"
 #include "transact_udp.h"
 #include "lazy_getaddr.h"
 
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+#include <pth.h>
 
-char *rbl_ip;
+#define DNS_HEADER 12
+#define DNS_PACKET 512
+static char *rbl_ip;
 
-// host 2.0.0.127.b.barracudacentral.org
-
-/** Necessary only on systems without glibc **/
-void *xmalloc(size_t size)
+static unsigned read16(const unsigned char *p)
 {
-	register void *value = malloc(size);
-
-	if (value == 0) {
-		fprintf(stderr, "tree: virtual memory exhausted.\n");
-		exit(1);
-	}
-	return value;
+    return ((unsigned)p[0] << 8) | p[1];
 }
 
-void *xrealloc(void *ptr, size_t size)
+/* Check the wire length without following compression pointers. */
+static int skip_name(const unsigned char *packet, size_t length, size_t *offset)
 {
-	register void *value = realloc(ptr, size);
-
-	if (value == 0) {
-		fprintf(stderr, "tree: virtual memory exhausted.\n");
-		exit(1);
-	}
-	return value;
+    size_t start = *offset;
+    while (*offset < length && *offset - start < 255) {
+        unsigned label = packet[(*offset)++];
+        if (!label)
+            return 0;
+        if ((label & 0xc0) == 0xc0) {
+            if (*offset == length)
+                return -1;
+            unsigned target = ((label & 63) << 8) | packet[(*offset)++];
+            return target >= DNS_HEADER && target < start ? 0 : -1;
+        }
+        if (label > 63 || label > length - *offset)
+            return -1;
+        *offset += label;
+    }
+    return -1;
 }
 
-/** 
- * @brief Explode strings into array by seperator
- * 
- * @param seperator (char)
- * @param *data (will be destructed, don't pass it a const or something stupid)
- * @param *len (input: max items to explode, output: num of items exploded)
- * 
- * @return 
- */
-char ** explode_mod2(char seperator, char *data, int *num)
+/* query is the original, locally generated IN A question. */
+int rbl_parse_reply(const unsigned char *query, size_t query_len,
+                    const unsigned char *reply, size_t length)
 {
-	int 	numres, i, plen, seplen, max = *num;
+    /* Require a standard, untruncated response with the reserved bit clear. */
+    if (query_len < DNS_HEADER + 5 || length < query_len || length > DNS_PACKET ||
+        read16(reply) != read16(query) || (reply[2] & 0xfa) != 0x80 ||
+        (reply[3] & 0x40) || read16(reply + 4) != 1 ||
+        memcmp(reply + DNS_HEADER, query + DNS_HEADER, query_len - DNS_HEADER))
+        return -1;
 
-	// Having a go at doing a memory efficient and quicker explode,
-	// only character based not string based for seperator.
-	// (But we'll try and keep the code ready for an update to that)
-	
-	int data_len = strlen(data);
-	int ncount = 0;
-
-	char **w = xmalloc(sizeof(char *) * data_len);
-
-	/*
-	for (i=0; i<max; i++) {
-		array[i] = NULL;
-	}
-	*/
-
-	// if (1 || *data != seperator) {	// Ideally, we should advance until we find the first non-seperated char.  But we will make the first result equal to the start of the buf memory, so it can be freed later.
-		w[ncount++] = data;
-	// }
-
-	for (i=1; i<data_len && (max && ncount < max); i++) {
-		if (data[i] == seperator) {
-			data[i] = 0;
-			w[ncount++] = (data + i + 1);
-		}
-	}
-
-	w[ncount] = NULL;
-
-	// free(buf);
-	*num = ncount;
-	return w;
+    unsigned rcode = reply[3] & 15;
+    unsigned answers = read16(reply + 6);
+    unsigned authority = read16(reply + 8);
+    unsigned records = answers + authority + read16(reply + 10);
+    size_t pos = query_len;
+    size_t name_len = query_len - DNS_HEADER - 4;
+    int result = -1;
+    for (unsigned i = 0; i < records; i++) {
+        size_t owner = pos;
+        if (skip_name(reply, length, &pos) || length - pos < 10)
+            return -1;
+        unsigned type = read16(reply + pos);
+        unsigned class = read16(reply + pos + 2);
+        unsigned size = read16(reply + pos + 8);
+        pos += 10;
+        if (size > length - pos)
+            return -1;
+        if (i < answers) {
+            /* Accept only a direct answer, compressed to the question or literal. */
+            if (rcode || type != 1 || class != 1 || size != 4 ||
+                (read16(reply + owner) != 0xc00c &&
+                 (pos - owner - 10 != name_len ||
+                  memcmp(reply + owner, query + DNS_HEADER, name_len))))
+                return -1;
+            result = 0;
+        } else if (!answers && i < answers + authority && class == 1 &&
+                   type == 6 && (rcode == 3 || rcode == 0)) {
+            size_t end = pos + size;
+            size_t field = pos;
+            if (skip_name(reply, end, &field) || skip_name(reply, end, &field) ||
+                end - field != 20)
+                return -1;
+            /* Preserve the historical SOA result for negative lookups. */
+            result = 6;
+        }
+        pos += size;
+    }
+    return pos == length ? result : -1;
 }
 
-void hex_dump(unsigned char *buf, int len) {
-   if (buf == NULL) {
-	  fprintf(stderr, "hex_dump cannot dump NULL buffer\n");
-	  return;
-   }
-   int i, j;
-   char c;
-   int start = 0;
-   for (i = 0; i<len; i++) {
-      if (!(i % 16) || i == len) {
-		 printf(" ");
-		 for (j = start; j<i; j++) {
-			c = buf[j];
-			printf("%c", (c > 31 && c < 127) ? c : '.');
-		 }
-
-         printf("\n%04x:\t", i);
-
-		 start = i;
-      }
-      printf("%02x ", buf[i]);
-   }
-   printf("\n");
-}
-
-void vhex(char *str, void *buf, int len) {
-   return;
-   printf("%s\n", str);
-   hex_dump(buf, len);
-}
-
-#define MAX_REPLY_SIZE 2048
-int dns_reply(char *reply, int len)
+int rbl_check_ip(const char *ip)
 {
-
-	//
-    // char *reply = calloc(1, MAX_REPLY_SIZE);
-	char buf[MAX_REPLY_SIZE];
-	char *p = reply, *b = buf;
-	char *result = malloc(256);
-	int _type, n;
-	size_t wlen;
-
-	if (len > MAX_REPLY_SIZE / 2) {
-	   fprintf(stderr, "dns reply too big (%d)\n", len);
-	   return -1;
-	}
-
-	*buf = 0;
-
-	vhex("whole packet", p, len - (p - reply));
-
-	p += 12;
-	vhex("start of fqdn read", p, len - (p - reply));
-	n = 0;
-	while (*p) {
-	   wlen = *(p++);
-	   strncpy(b, p, wlen);
-	   *(b + wlen) = 0;
-	   // printf("[%02d] %s (%d).", n++, b, len);
-	   b += wlen;
-	   *(b++) = '.';
-	   p += wlen;
-	   vhex("\nnext fqdn read", p, len - (p - reply));
-	}
-	p++; // skip over the 0x00 that signified end of fqdn strings
-	// printf("\nfqdn: %s\n", buf);
-
-
-//   array_shift _unk int_array
-//   array_shift _unk int_array
-//   array_shift _unk int_array
-//   array_shift _unk int_array
-
-   // while (( ${#int_array[@]} ))
-
-	  // 44 a4 81 80 00 01 00 03 00 00 00 00 04 61 39 35 30 03 67 69 33 06 61 6b 61 6d
-	  // 61 69 03 6e 65 74 00 00 01 00 01 c0 0c 00 01 00 01 00 00 00 14 00 04 3d 09 e1
-	  // 98 c0 0c 00 01 00 01 00 00 00 14 00 04 3d 09 e1 88 c0 0c 00 01 00 01 00 00 00
-	  // 14 00 04 3d 09 e1 96
-
-	  // --? --? -TYPE   CLASS   -----------TTL  RDLEN   1-- 2-- 3-- 4--
-	  // 192 12  0   1   0   1   0   0   0   20  0   4   61  9   225 152
-	  // 192 12  0   1   0   1   0   0   0   20  0   4   61  9   225 136
-	  // 192 12  0   1   0   1   0   0   0   20  0   4   61  9   225 150
-
-	// vhex("skip 7", p, len - (p - reply));
-	p += 7;
-	// vhex("type", p, len - (p - reply));
-	_type = (int)*(p++);
-	p += 8;
-	// vhex("skiped 8", p, len - (p - reply));
-
-   if (_type != 1) {
-	  // printf("_type !=1, type = %d\n", _type);
-	  return (_type > 0) ? _type : -1;
-   }
-
-   sprintf(result, "%d.%d.%d.%d", *p, *(p + 1), *(p + 2), *(p + 3));
-   p += 4;
-
-   // printf("result: %s\n", result);
-   free(result);
-
-   return 0;
-
+    return rbl_lookup(ip, rbl_ip ? rbl_ip : "203.12.176.130", "53");
 }
 
-#define MAX_QUERY_SIZE 256
-char *dns_query(char *fqdn, size_t *len) {
-   int i;
-   int count = 0;
-   char **w;
-   char *query = calloc(1, MAX_QUERY_SIZE);
-   char *p = query;
-   static uint16_t random_header = 0;
-   if (strlen(fqdn) > MAX_QUERY_SIZE / 2) {
-	  fprintf(stderr, "fqdn too big (%d)\n", (int)strlen(fqdn));
-	  return NULL;
-   }
+int rbl_lookup(const char *ip, const char *host, const char *port)
+{
+    unsigned char addr[4];
+    unsigned char query[64] = {[2] = 1, [5] = 1};
+    unsigned char reply[DNS_PACKET];
+    if (inet_pton(AF_INET, ip, addr) != 1 ||
+        getrandom(query, 2, GRND_NONBLOCK) != 2)
+        return -1;
 
-   random_header += (uint16_t)time(NULL);
+    size_t pos = DNS_HEADER;
+    for (int i = 3; i >= 0; i--) {
+        int n = snprintf((char *)query + pos + 1, 4, "%u", (unsigned)addr[i]);
+        if (n < 1 || n > 3)
+            return -1;
+        query[pos] = n;
+        pos += n + 1;
+    }
+    static const unsigned char suffix[] = "\1b\20barracudacentral\3org\0\0\1\0\1";
+    _Static_assert(DNS_HEADER + 4 * 4 + sizeof(suffix) <= sizeof(query), "query size");
+    memcpy(query + pos, suffix, sizeof(suffix) - 1);
+    pos += sizeof(suffix) - 1;
 
-   random_header += 31337;
-   *(p++) = random_header & 0xff;
-   *(p++) = (random_header >> 8) & 0xff;
-   // count = sprintf(p, "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00");
-   *(p++) = 0x01;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x01;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-
-   int items = 255;
-   w = explode_mod2('.', fqdn, &items); // , &count);
-   for (i=0; w[i]; i++) {
-	  // printf("w[%d]: %s\n", i, w[i]);
-	  *(p++) = (uint8_t) strlen(w[i]);
-	  p += sprintf(p, "%s", w[i]);
-   }
-   free(w);
-
-   //    query+="\x00\x00\x01\x00\x01"
-
-   *(p++) = 0x00;
-   *(p++) = 0x00;
-   *(p++) = 0x01;
-   *(p++) = 0x00;
-   *(p++) = 0x01;
-
-   // printf("%s:%d:\n", __FILE__, __LINE__);
-   vhex("dns_query", query, p - query);
-   *len = (int)(p - query);
-   return query;
+    int n = transact_udp(host, port, query, pos, reply, sizeof(reply));
+    return n < 0 ? -1 : rbl_parse_reply(query, pos, reply, (size_t)n);
 }
 
-
-#define MAX_FQDN_SIZE 128
-int rbl_check_ip(char *ip) {
-   char **w;
-   char fqdn[MAX_FQDN_SIZE];
-   char *query = NULL;
-   int count;
-
-   if (strlen(ip) > MAX_FQDN_SIZE / 2) {
-	  fprintf(stderr, "ip too long (%d)\n", (int)strlen(ip));
-	  return 1;
-   }
-
-   char *str = strdup(ip);
-
-   int items = 8;
-   w = explode_mod2('.', str, &items); // , &count);
-   if (items != 4) {
-	  fprintf(stderr, "exploded ip had wrong number of dots ('%s', %d)\n", str, items);
-	  return -1;
-   }
-   sprintf(fqdn, "%s.%s.%s.%s.b.barracudacentral.org", w[3], w[2], w[1], w[0]);
-   // fprintf(stderr, "fqdn: %s\n", fqdn);
-   free(w);
-   free(str);
-		 
-   size_t len = MAX_FQDN_SIZE;
-   char *fqdn_copy = strdup(fqdn);
-   query = dns_query(fqdn, &len);
-   if (!query) {
-	  fprintf(stderr, "dns_query(%s, %d) return NULL\n", fqdn_copy, (int)len);
-	  free(fqdn_copy);
-	  exit(1);
-   }
-
-   free(fqdn_copy);
-   // query will be 256 MAX_QUERY_SIZE bytes alloced
-   vhex("query", query, len);
-
-   // transact_udp(const char *host, const char *port, char *buffer, size_t *length, const size_t max_length);
-   transact_udp(rbl_ip ? rbl_ip : "203.12.176.130", "53", query, &len, MAX_QUERY_SIZE);
-   vhex("query", query, len);
-   return dns_reply(query, len);
-   // printf("%d\n", dns_reply(dns_request(fqdn), 128));
-}
-
-int rbl_init(char *_rbl_ip) {
-   int i;
-   // char *rbl_ip;
-   if (_rbl_ip) {
-	  rbl_ip = _rbl_ip;
-	  printf("rbl_ip set to %s\n", rbl_ip);
-   } else {
-	  if (lazy_getaddr("geons01.barracudacentral.org.", &rbl_ip)) {
-		 fprintf(stderr,"failed to resolve geons01.barracudacentral.org.\n");
-		 exit(1);
-	  }
-	  printf("geons01.barracudacentral.org. resolved to %s\n", rbl_ip);
-   }
-   // printf("%s: %d\n", argv[i], rbl_check_ip(argv[i], rbl_ip));
+int rbl_init(char *server)
+{
+    if (server)
+        rbl_ip = server;
+    else if (lazy_getaddr("geons01.barracudacentral.org.", &rbl_ip)) {
+        fprintf(stderr, "failed to resolve geons01.barracudacentral.org.\n");
+        exit(1);
+    }
+    return 0;
 }
 
 #ifdef RBL_MAIN
-int main(int argc, char **argv) {
-   int i;
-   rbl_init(NULL);
-   printf("127.0.0.2: %d\n", rbl_check_ip("127.0.0.2"));
-   for (i=1; i<argc; i++) {
-	  printf("%s: %d\n", argv[i], rbl_check_ip(argv[i]));
-   }
-   // dns_query("2.0.0.127.b.barracudacentral.org");
+int main(int argc, char **argv)
+{
+    rbl_init(NULL);
+    if (!pth_init())
+        return 1;
+    printf("127.0.0.2: %d\n", rbl_check_ip("127.0.0.2"));
+    for (int i = 1; i < argc; i++)
+        printf("%s: %d\n", argv[i], rbl_check_ip(argv[i]));
+    pth_kill();
 }
 #endif
-
-
-// vim: set ts=4 sts=0 sw=3 noet:

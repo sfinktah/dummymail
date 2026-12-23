@@ -1,11 +1,8 @@
-extern char *rbl_ip;
+#pragma once
+#include <stddef.h>
 
-// char ** explode_mod2(char seperator, char *data, int *num)
-// void hex_dump(unsigned char *buf, int len) {
-// void vhex(char *str, void *buf, int len) {
-// dns_reply(char *reply, int len)
-// char *dns_query(char *fqdn, size_t *len) {
-
-int rbl_check_ip(char *ip);
-int rbl_init(char *_rbl_ip);
-
+int rbl_check_ip(const char *ip);
+int rbl_lookup(const char *ip, const char *host, const char *port);
+int rbl_init(char *server);
+int rbl_parse_reply(const unsigned char *query, size_t query_len,
+                    const unsigned char *reply, size_t length);
