@@ -1,5 +1,9 @@
 # dummymail changelog
 
+## 1.0.2 — Limit concurrent executable mailbox deliveries
+
+Reserve a slot before creating temporary input. `SMTP_HANDLER_LIMIT` defaults to 8 across the daemon. Excess executable deliveries receive `451` while ordinary mailbox delivery continues.
+
 ## 1.0.1 — Validate RBL replies and bound GNU Pth UDP waits
 
 Connected each UDP socket to its server. The local DNS parser checks packet bounds, transaction ID and question. `RBL_TIMEOUT_SECONDS` defaults to 20. Failed lookups record `-1` and let SMTP continue.

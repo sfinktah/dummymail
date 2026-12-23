@@ -123,6 +123,32 @@ def check_aliases(host, port, mailbox, root):
     assert b"Message admitted by the existing catch-all" not in stored
 
 
+def check_handlers(host, port, domain):
+    handler = domain / "handler"
+    handler.write_text("#!/bin/sh\ncat > /dev/null\ntouch example.test/started\n"
+                       "while [ ! -e example.test/release ]; do sleep .02; done\n")
+    handler.chmod(0o755)
+    with session(host, port) as (first, pending), session(host, port) as (second, file):
+        for sock, stream in ((first, pending), (second, file)):
+            command(sock, stream, b"EHLO localhost", b"250")
+        begin_message(first, pending, b"handler")
+        first.sendall(b"Subject: held\r\n\r\npending\r\n.\r\n")
+        for _ in range(80):
+            if (domain / "started").exists():
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("Handler did not start")
+        begin_message(second, file, b"handler")
+        send_message(second, file, b"busy", b"451")
+        begin_message(second, file)
+        send_message(second, file, b"ordinary delivery while busy")
+        (domain / "release").touch()
+        receive(pending, b"250")
+        begin_message(second, file, b"handler")
+        send_message(second, file, b"slot reused")
+
+
 def check_cleanup(proc, host, port, mailbox):
     fd_dir = f"/proc/{proc.pid}/fd"
     baseline = len(os.listdir(fd_dir))
@@ -204,6 +230,7 @@ def main():
                 check_aliases(host, ipv4_port, alias_mailbox, root)
                 if not standard:
                     check_cleanup(proc, host, ipv4_port, mailbox)
+                    check_handlers(host, ipv4_port, domain)
             except BaseException:
                 log.seek(0)
                 sys.stderr.buffer.write(log.read())

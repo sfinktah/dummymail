@@ -186,6 +186,10 @@ static int wait_for_handler(pid_t child, const struct smtp_state *state)
     }
 }
 
+#ifndef SMTP_HANDLER_LIMIT
+#define SMTP_HANDLER_LIMIT 8
+#endif
+
 static int deliver_to_handler(const char *path, const struct smtp_state *state)
 {
     FILE *input = tmpfile();
@@ -391,7 +395,15 @@ int deliver_message(const struct smtp_state *state)
     } else if (!S_ISREG(info.st_mode)) {
         result = delivery_error(state, "delivery target is not a regular file or mailbox alias", EINVAL);
     } else if (info.st_mode & 0111) {
-        result = deliver_to_handler(path, state);
+        /* GNU Pth schedules cooperatively. Reserve before any yielding work. */
+        static unsigned active_handlers;
+        if (active_handlers >= SMTP_HANDLER_LIMIT) {
+            result = delivery_error(state, "delivery handler limit", EAGAIN);
+        } else {
+            active_handlers++;
+            result = deliver_to_handler(path, state);
+            active_handlers--;
+        }
     } else {
         result = append_to_mailbox(directory, state->szUser, 0, state);
     }

@@ -16,7 +16,10 @@ All listeners share the following compile-time defaults. Override them with `-D`
 
 | Define | Default | Meaning |
 | --- | ---: | --- |
+| `SMTP_HANDLER_LIMIT` | 8 | Concurrent executable deliveries |
 | `RBL_TIMEOUT_SECONDS` | 20 | UDP lookup timeout |
+
+At most 8 executable deliveries run concurrently (`SMTP_HANDLER_LIMIT`). When all slots are busy, executable delivery returns `451` after DATA so the sender can retry. Ordinary mailbox delivery can continue.
 
 With `-DRBL`, the daemon resolves the server name at startup. Each IPv4 lookup uses a connected UDP socket with a configurable GNU Pth timeout of 20 seconds by default. The local parser accepts direct A answers and recognizes negative SOA replies. Failed or unsupported lookups record `-1` and allow SMTP to continue.
 
