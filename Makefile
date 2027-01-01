@@ -1,7 +1,7 @@
 CC_OPT =
 LIBS = -lpth
 MAIL_LIBS = -lresolv
-CRYPTO ?= openssl
+CRYPTO ?= 2ton
 VENDOR_2TON ?= vendor/2ton
 HEAVYTHING = $(VENDOR_2TON)/heavything
 FASM ?= fasm
@@ -49,6 +49,10 @@ $(PROVIDER): FORCE | $(TEST_BUILD_DIR)
 # Keep the pinned release pristine. Use only the allocator changes from
 # sfink-security-patch1 and check the normalized result before assembly.
 HEAP_SHA256 = 237651209b35f7a18d90ef02377902feeb66e6d4c8d5985e5fbadbabf9365591
+$(HEAVYTHING)/heap.inc:
+	@echo "HeavyThing is missing. Run git submodule update --init -- vendor/2ton/heavything or use make CRYPTO=openssl." >&2
+	@exit 1
+
 $(TEST_BUILD_DIR)/heap.inc: $(HEAVYTHING)/heap.inc $(VENDOR_2TON)/heap-1.24.patch Makefile | $(TEST_BUILD_DIR)
 	tr -d '\r' < "$<" > "$@.tmp"
 	tr -d '\r' < "$(VENDOR_2TON)/heap-1.24.patch" | patch -s -f -F0 -r - "$@.tmp"

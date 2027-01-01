@@ -17,17 +17,17 @@ The [submodule](.gitmodules) pins [sfinktah/HeavyThing at 1fe5960](https://githu
 
 ## Build and run
 
-The default provider is OpenSSL EVP. It retains the toolchain's normal PIE setting. To use HeavyThing for **all DKIM cryptographic primitives**, install FASM and GNU patch and build on Linux x86-64.
+HeavyThing (`CRYPTO=2ton`) is the default and recommended provider on Linux x86-64. Install FASM and GNU patch along with the [build and test dependencies](README.md#local-build-and-tests).
 
 ```sh
 git submodule update --init -- vendor/2ton/heavything
-make CRYPTO=2ton all test
+make all test
 ./dummymail -c ./dummymail.conf -s /var/spool/virtual -a all
 ```
 
 The 2ton adapter uses its SHA-256, Ed25519 verification and RSA public arithmetic. [dkim_2ton.c](dkim_2ton.c) reads a DER RSA SubjectPublicKeyInfo and checks the entire PKCS#1 v1.5 SHA-256 encoding. It accepts odd public exponents of at least 3 that fit in 32 bits. [dkim.c](dkim.c) handles the mail format, canonicalization and bounded base64 decoding. SPF requires no signature primitives. DNS transaction IDs come from Linux `getrandom`.
 
-The assembly uses absolute addresses, so this provider links the daemon with `-no-pie`. The adapter declares a non-executable GNU stack. The tested 2ton daemon linked GNU Pth, libresolv and libc without libcrypto. The Python test signer is separate. Run `make CRYPTO=openssl` to select the portable provider again. Rebuild from clean objects when changing compiler definitions.
+The assembly uses absolute addresses, so this provider links the daemon with `-no-pie`. The adapter declares a non-executable GNU stack. The tested 2ton daemon linked GNU Pth, libresolv and libc without libcrypto. The Python test signer is separate. Run `make CRYPTO=openssl` to select the portable OpenSSL EVP provider and retain the toolchain's normal PIE setting. Rebuild from clean objects when changing compiler definitions.
 
 ### Policy and result headers
 

@@ -14,7 +14,13 @@ List installed distributions with `wsl.exe --list --verbose`. If necessary, inst
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential libpth-dev libssl-dev python3 python3-cryptography coreutils util-linux mount
+sudo apt-get install build-essential git libpth-dev fasm patch python3 python3-cryptography coreutils util-linux mount
+```
+
+The default Linux x86-64 build uses HeavyThing. Initialize the pinned submodule from the repository root in the same environment you use for Git.
+
+```sh
+git submodule update --init -- vendor/2ton/heavything
 ```
 
 Use a trusted checkout. The full run explicitly starts the privileged stage as WSL root, including its build. To run only as the ordinary WSL user, use `-Suite user`.
@@ -44,12 +50,11 @@ The smoke daemon uses shorter deadlines, three total sessions, two per network, 
 
 `tests/auth_loopback.py` starts the smoke daemon with all three checks and a private UDP/TCP DNS responder. It signs messages with disposable keys before opening the timed session. Other SMTP tests pass `-a none` explicitly. No mail checks contact public DNS.
 
-For the x86-64 HeavyThing build, install `fasm` and `patch`. The WSL harness reads the pinned submodule and allocator patch under `vendor/2ton`. Make applies the patch to a temporary copy and checks its SHA-256 before assembly.
+The WSL harness reads the pinned submodule and allocator patch under `vendor/2ton`. Make applies the patch to a temporary copy and checks its SHA-256 before assembly. To test the optional OpenSSL provider, install `libssl-dev` and run the following in Ubuntu.
 
 ```sh
-git submodule update --init -- vendor/2ton/heavything
-CRYPTO=2ton python3 -I tests/wsl.py normal
-CRYPTO=2ton python3 -I tests/wsl.py sanitized
+CRYPTO=openssl python3 -I tests/wsl.py normal
+CRYPTO=openssl python3 -I tests/wsl.py sanitized
 ```
 
 The sanitizer instruments the C code only. The assembly is exercised through the same independent signature and SMTP tests.

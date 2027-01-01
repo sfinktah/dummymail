@@ -6,7 +6,7 @@ SPF and DKIM now run by default. Deliveries include `Received-SPF` and `Authenti
 
 RBL, SPF and DKIM share a GNU Pth resolver with connected UDP, TCP fallback and bounded waits. RBL remains opt-in. Use `-a all` for all three, `-a none` to disable mail checks, or a comma-separated selection. The resolver uses the first nameserver in `/etc/resolv.conf` unless overridden by `-n` and `-p`.
 
-The default build uses OpenSSL. On Linux x86-64, `make CRYPTO=2ton` uses the pinned HeavyThing submodule with the allocator fix applied to a build copy. Both providers verify RSA-SHA256 and Ed25519-SHA256. See [mail checks](MAIL-CHECKS.md) for build instructions and limits.
+HeavyThing (`CRYPTO=2ton`) is the default and recommended provider on Linux x86-64. The build applies the allocator fix to a copy of the pinned submodule's `heap.inc` and links with `-no-pie`. Use `make CRYPTO=openssl` for the portable build. Both providers verify RSA-SHA256 and Ed25519-SHA256. See [mail checks](MAIL-CHECKS.md) for build instructions and limits.
 
 Added delivery tests for case-insensitive Reply-To detection before and after From, including preservation of folded fields. The loopback suite checks signed messages, multiple signatures, DNS failures, deadlines and progress across concurrent SMTP sessions.
 

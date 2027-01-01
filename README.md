@@ -53,21 +53,25 @@ A mailbox alias can point to an existing regular, non-executable file in the vir
 
 ## Local build and tests
 
-Run `pwsh -NoProfile -File .\test-wsl.ps1` from PowerShell for the full WSL harness. See [TESTING.md](TESTING.md) for setup, individual suites and the root-only checks.
+**HeavyThing is the default and recommended DKIM provider on Linux x86-64.** Plain `make` selects `CRYPTO=2ton`. It builds the daemon using the pinned [HeavyThing submodule](https://github.com/sfinktah/HeavyThing) for SHA-256, RSA and Ed25519. The build patches and verifies a copy of the allocator, leaving the submodule unchanged. The daemon has no OpenSSL dependency.
 
-On Ubuntu or WSL, the portable build uses OpenSSL for DKIM. The test suite generates disposable signing keys with Python cryptography.
+From the repository root on Ubuntu or WSL, initialize the submodule, build and test. Python cryptography generates disposable signing keys for the tests.
 
 ```sh
-sudo apt-get install build-essential libpth-dev libssl-dev python3 python3-cryptography
+sudo apt-get install build-essential git libpth-dev fasm patch python3 python3-cryptography
+git submodule update --init -- vendor/2ton/heavything
 make all sample test
 ```
 
-For Linux x86-64, the 2ton build uses the pinned [HeavyThing submodule](https://github.com/sfinktah/HeavyThing) and builds without linking OpenSSL. The build applies the allocator fix in the build directory. Use the same provider option when installing.
+HeavyThing uses absolute addresses. The build passes `-no-pie`, so Linux cannot randomize the load address of the main executable. If you require a position-independent executable (PIE) or build on another architecture, select OpenSSL. This uses the toolchain's normal PIE settings and needs neither FASM nor the submodule.
 
 ```sh
-sudo apt-get install build-essential libpth-dev fasm patch python3 python3-cryptography
-git submodule update --init -- vendor/2ton/heavything
-make CRYPTO=2ton all test
+sudo apt-get install build-essential libpth-dev libssl-dev python3 python3-cryptography
+make CRYPTO=openssl all sample test
 ```
+
+To install in `/usr/local/sbin`, run `sudo make install` for HeavyThing or `sudo make CRYPTO=openssl install` for OpenSSL. Changing `CRYPTO` relinks the daemon. Run `make clean` before changing compiler flags.
+
+Run `pwsh -NoProfile -File .\test-wsl.ps1` from PowerShell for the full WSL harness. See [TESTING.md](TESTING.md) for setup, individual suites and the root-only checks.
 
 For an isolated daemon run, pass `-c` with a configuration containing only loopback listeners on unused high ports and `-s` with a temporary spool directory. The normal default spool remains `/var/spool/virtual`.
