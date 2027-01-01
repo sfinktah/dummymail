@@ -1,0 +1,3 @@
+[submodule "vendor/2ton/heavything"]
+	path = vendor/2ton/heavything
+	url = https://github.com/sfinktah/HeavyThing.git

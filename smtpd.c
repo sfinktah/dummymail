@@ -410,8 +410,16 @@ const char *smtp_process_line(struct smtp_state *state, char *line, size_t lengt
     }
 
     if (command_is(line, "HELO") || command_is(line, "EHLO")) {
-        if (!*skip_spaces(line + 4))
+        const char *name = skip_spaces(line + 4);
+        if (!*name)
             return "501 5.5.2 Missing greeting argument\r\n";
+        size_t size = strlen(name);
+        while (size && (name[size - 1] == ' ' || name[size - 1] == '\t'))
+            size--;
+        if (size >= sizeof(state->helo))
+            size = 0;
+        memcpy(state->helo, name, size);
+        state->helo[size] = 0;
         smtp_reset_message(state);
         state->phase = SMTP_AWAIT_MAIL;
         state->nState = SMTP_HELO;

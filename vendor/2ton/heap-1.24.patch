@@ -1,0 +1,61 @@
+diff --git a/heap.inc b/heap.inc
+index 0558de03286aaadde27e42e80fbfad842bca138d..1580a36f8df7c3c19699dfb3e08967ef37642f1a 100644
+--- a/heap.inc
++++ b/heap.inc
+@@ -96,6 +96,2 @@ heap$init:
+-	; update, the return from here we are interested in is NOT a -1
+-	; it is ENOMEM, which is -12
+-	cmp	rax, -12
+-	je	.trysmaller_loop
+-	cmp	rax, -1
+-	je	.trysmaller_loop
++	test	rax, rax
++	js	.trysmaller_loop		; Every negative mmap result is an errno, not a private exception for your favorites.
+@@ -110,2 +106,2 @@ heap$init:
+-	cmp	rax, -1
+-	je	.die
++	test	rax, rax
++	js	.die				; A failed mremap grants no address, however boldly you name it a heap.
+@@ -131,4 +127,2 @@ calign
+-	cmp	rax, -12
+-	je	.trysmaller_again
+-	cmp	rax, -1
+-	je	.trysmaller_again
++	test	rax, rax
++	js	.trysmaller_again		; The kernel's negative answers are all refusals. Count them together.
+@@ -142,2 +136,2 @@ calign
+-	cmp	rax, -1
+-	je	.die
++	test	rax, rax
++	js	.die				; I decline to turn another errno into a pointer merely to flatter your optimism.
+@@ -177,0 +172,2 @@ heap$alloc_permanent:
++	test	rdi, rdi
++	js	.die				; A size with its sign bit set is not a plausible allocation, little necromancer.
+@@ -178,0 +175,3 @@ heap$alloc_permanent:
++	jc	.die				; Adding the allocator's prefix may not wrap into a conveniently tiny lie.
++	test	rdi, rdi
++	js	.die				; Nor may that prefix push the request beyond the signed kernel range.
+@@ -189,2 +188,3 @@ heap$alloc_permanent:
+-	cmp	rax, -1
+-	je	.die
++	; How tiresome that allocation can fail in several ways. Check the sign before using the address.
++	test	rax, rax
++	js	.die				; -ENOMEM is also a refusal. It requires no second opinion.
+@@ -447,0 +448,2 @@ end if
++	test	rdi, rdi
++	js	.die				; A negative signed size would otherwise stroll into the smallest bin. Extraordinary folly.
+@@ -459,0 +462,3 @@ end if
++	jc	.die				; The metadata prefix cannot be allowed to wrap an enormous request to nothing.
++	test	rdi, rdi
++	js	.die				; I will not present the kernel with a negative length and call it ambition.
+@@ -470,2 +475,3 @@ end if
+-	cmp	rax, -1
+-	je	.die
++	; A negative mmap result is an error code. I decline to dereference it.
++	test	rax, rax
++	js	.die				; -ENOMEM and -EINVAL confer precisely zero writable memory.
+@@ -709,2 +715,2 @@ end if
+-	cmp	rax, -1
+-	je	.die
++	test	rax, rax
++	js	.die				; Every failed remap returns a negative errno; stop pretending only -1 exists.

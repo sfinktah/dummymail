@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "deliver_message.h"
 #include "smtp_deadline.h"
+#include "mail_checks.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -69,6 +70,17 @@ static int write_fields(FILE *out, const struct smtp_state *state,
     int rewritten = 0;
     for (const char *field = message; field < header_end;) {
         const char *end = field_end(field, header_end);
+        /* Public SMTP has no trusted internal hops. Only the receiver may
+           assert Authentication-Results here. DKIM saw the complete original.
+           Preserve ARC and previous Received-SPF trace fields below ours. */
+        if ((state->checks && state->checks->rbl && !strncasecmp(field, "X-SpamTrak-RBL-Result:", 22)) ||
+            ((state->spf_result || state->dkim) &&
+             !strncasecmp(field, "Authentication-Results:", sizeof("Authentication-Results:") - 1)) ||
+            (state->spf_result && !strncasecmp(field, "X-SpamTrak-SPF-Result:", 22)) ||
+            (state->dkim && !strncasecmp(field, "X-SpamTrak-DKIM-Result:", 23))) {
+            field = end;
+            continue;
+        }
         if (!rewritten && strncasecmp(field, "From:", 5) == 0) {
             const char *value = field + 5;
             size_t length = end - value;
@@ -76,10 +88,6 @@ static int write_fields(FILE *out, const struct smtp_state *state,
                              "X-SpamTrak-Tag: %s\nX-SpamTrak-RemoteIp: %s\n",
                         (int)length, value, state->szFrom, state->szTo, state->szRemoteIp) < 0)
                 return -1;
-#ifdef RBL
-            if (fprintf(out, "X-SpamTrak-RBL-Result: %d\n", state->nRblResult) < 0)
-                return -1;
-#endif
             if (!has_reply_to && strcmp(state->szHost, "streetfx.com.au") != 0 &&
                 fprintf(out, "Reply-To:%.*s", (int)length, value) < 0)
                 return -1;
@@ -126,6 +134,12 @@ static int write_message(FILE *out, const struct smtp_state *state)
                 *state->szFrom ? state->szFrom : "Unknown", mbox_date,
                 state->szRemoteIp, state->szRemoteIp, state->szRemoteIp,
                 state->szTo, trace_date) < 0)
+        return -1;
+
+    if (mail_write_results(out, state))
+        return -1;
+    if (state->checks && state->checks->rbl &&
+        fprintf(out, "X-SpamTrak-RBL-Result: %d\n", state->nRblResult) < 0)
         return -1;
 
     const char *message = state->szMessage ? state->szMessage : "";

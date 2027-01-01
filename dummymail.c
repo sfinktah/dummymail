@@ -23,10 +23,7 @@
 #include "smtp_deadline.h"
 #include "smtp.h"
 #include "smtp_transport.h"
-#include "deliver_message.h"
-#ifdef RBL
-#include "rbl.h"
-#endif
+#include "mail_checks.h"
 
 #define GREETING "220 mail Service Ready\r\n"
 #define BUSY "421 Too many connections, please try again later\r\n"
@@ -62,6 +59,7 @@
 #define SMTP_TRANSACTION_SECONDS 600
 #endif
 static int threads;
+static struct mail_checks checks;
 
 _Static_assert(SMTP_CONNECTION_LIMIT > 0 && SMTP_CONNECTION_LIMIT <= FD_SETSIZE,
                "invalid SMTP_CONNECTION_LIMIT");
@@ -192,18 +190,13 @@ static void basic_init(void)
 		perror("getrlimit");
 	}
 
-#ifdef RBL
-	printf("Resolving barracudanetworks...\n");
-	rbl_init(NULL);                                                                                                                                                                                                                                    
-#endif
-
 }
 
 static void serve_session(struct session_slot *slot)
 {
 	pth_event_t timeout = NULL;
 	struct smtp_deadline *deadline = &slot->deadline;
-	struct smtp_state state = {.deadline = deadline};
+	struct smtp_state state = {.deadline = deadline, .checks = &checks, .nRblResult = -1};
 	char caLine[MAX_LINE];
 	struct smtp_reader reader = {0};
 	int fd = slot->fd;
@@ -228,11 +221,8 @@ static void serve_session(struct session_slot *slot)
 	}
 #endif
 
-	printf("Connection Received: %16s %d\n", state.szRemoteIp, state.nRblResult);
-#ifdef RBL
-	state.nRblResult = rbl_check_ip(remote);
-	printf("RBL says: %i\n", state.nRblResult);
-#endif
+	printf("Connection Received: %16s\n", state.szRemoteIp);
+	mail_checks_peer(&state);
 
 	if (smtp_write_all(fd, GREETING, sizeof(GREETING) - 1, timeout) != 0)
 		goto done;
@@ -248,7 +238,7 @@ static void serve_session(struct session_slot *slot)
 
 		const char *output;
 		if (result == SMTP_LINE_OK) {
-			output = smtp_process_line(&state, caLine, length, deliver_message);
+			output = smtp_process_line(&state, caLine, length, mail_checks_deliver);
 			if (state.nState == SMTP_MAIL_FROM &&
 			    smtp_deadline_begin_transaction(deadline, SMTP_TRANSACTION_SECONDS) != 0)
 				break;
@@ -428,16 +418,26 @@ int main(int argc, char *argv[])
 {
 	const char *config_argument = NULL;
 	const char *spool = "/var/spool/virtual";
+	const char *resolver = NULL, *port = "53", *enabled = NULL;
 	int option;
-	while ((option = getopt(argc, argv, "c:s:")) != -1) {
+	while ((option = getopt(argc, argv, "c:s:a:n:p:")) != -1) {
 		switch (option) {
 			case 'c': config_argument = optarg; break;
 			case 's': spool = optarg; break;
+			case 'a': enabled = optarg; break;
+			case 'n': resolver = optarg; break;
+			case 'p': port = optarg; break;
 			default: return EXIT_FAILURE;
 		}
 	}
-	if (optind != argc) {
-		fprintf(stderr, "Usage: %s [-c config] [-s spool]\n", argv[0]);
+	if (optind != argc || mail_checks_configure(&checks, enabled)) {
+		fprintf(stderr, "Usage: %s [-c config] [-s spool] [-a rbl,spf,dkim|all|none] "
+		                "[-n resolver-IP] [-p DNS-port]\n", argv[0]);
+		return EXIT_FAILURE;
+	}
+	if ((checks.rbl || checks.spf || checks.dkim) &&
+	    dns_server_init(&checks.server, resolver, port)) {
+		fprintf(stderr, "Expected a numeric DNS server address and valid port\n");
 		return EXIT_FAILURE;
 	}
 
@@ -480,7 +480,7 @@ int main(int argc, char *argv[])
 	    !pth_attr_set(attributes, PTH_ATTR_NAME, "generic_accept") ||
 	    !pth_attr_set(attributes, PTH_ATTR_JOINABLE, FALSE) ||
 	    !pth_attr_set(handler_attributes, PTH_ATTR_NAME, "smtpd_handler") ||
-	    !pth_attr_set(handler_attributes, PTH_ATTR_STACK_SIZE, 64 * 1024) ||
+	    !pth_attr_set(handler_attributes, PTH_ATTR_STACK_SIZE, (checks.spf || checks.dkim ? 128 : 64) * 1024) ||
 	    !pth_attr_set(handler_attributes, PTH_ATTR_JOINABLE, FALSE)) {
 		if (attributes)
 			pth_attr_destroy(attributes);

@@ -235,6 +235,13 @@ def check_cleanup(proc, host, port, ipv6_port, mailbox):
 
 def main():
     standard = "--standard" in sys.argv[2:]
+    system_spool = "--system-spool" in sys.argv[2:]
+    if system_spool:
+        if os.geteuid() != 0 or os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"):
+            raise RuntimeError("System spool test requires a private root mount namespace")
+        # This mount lasts only for the test namespace. Never write to the host spool.
+        subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m,mode=0755",
+                        "tmpfs", "/var/mail"], check=True)
     with tempfile.TemporaryDirectory(prefix="dummymail-loopback-") as directory:
         root = Path(directory)
         domain = root / "example.test"
@@ -243,8 +250,8 @@ def main():
         unavailable.mkdir()
         mailbox = domain / "inbox"
         mailbox.touch(mode=0o600)
-        alias_mailbox = root / "mail" / "sfinktah"
-        alias_mailbox.parent.mkdir()
+        alias_mailbox = (Path("/var/mail") if system_spool else root / "mail") / "sfinktah"
+        alias_mailbox.parent.mkdir(exist_ok=True)
         alias_mailbox.touch(mode=0o600)
         (root / "sfinktah").symlink_to(alias_mailbox)
         alias_domain = root / "spamtrak.org"
@@ -266,11 +273,16 @@ def main():
         daemon = Path(sys.argv[1]).resolve()
         with tempfile.TemporaryFile() as log:
             proc = subprocess.Popen(
-                [str(daemon), "-c", str(config), "-s", str(root)],
+                [str(daemon), "-c", str(config), "-s", str(root), "-a", "none"],
                 stdout=log, stderr=subprocess.STDOUT,
             )
             try:
                 wait_until_ready(proc, host, ipv4_port)
+                if os.geteuid() == 0:
+                    status = Path(f"/proc/{proc.pid}/status").read_text().splitlines()
+                    for field in ("Uid:", "Gid:"):
+                        ids = next(line.split()[1:] for line in status if line.startswith(field))
+                        assert ids == ["8"] * 4, (field, ids)
                 check_transactions(host, ipv4_port, ipv6_port, mailbox)
                 check_aliases(host, ipv4_port, alias_mailbox, root)
                 if not standard:

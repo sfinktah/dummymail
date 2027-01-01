@@ -60,6 +60,8 @@ enum smtp_data_error {
 };
 
 struct smtp_deadline;
+struct mail_checks;
+struct dkim_results;
 
 struct smtp_state {
     enum smtp_phase phase;
@@ -68,6 +70,10 @@ struct smtp_state {
     char *szFrom;
     char *szMessage;
     const char *szRemoteIp;
+    char helo[256];
+    const struct mail_checks *checks;
+    const char *spf_result;
+    const struct dkim_results *dkim;
     char szUser[SMTP_RECIPIENT_MAX + 1];
     char szHost[SMTP_RECIPIENT_MAX + 1];
     size_t nMessageLen;

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -146,6 +147,49 @@ static void check_delivery(void)
     assert(unlink("capture") == 0);
 }
 
+static void check_reply_to(void)
+{
+    static const struct {
+        char *message;
+        const char *expected;
+    } cases[] = {
+        {"reply-to: first@example.test\nSubject: before\nFrom: Alice <a@example.test>\n\nBody\n",
+         "reply-to: first@example.test\n"},
+        {"From: Alice <a@example.test>\nSubject: after\n"
+         "Reply-to: Support Team\n\t<support@example.test>,\n backup@example.test\n\nBody\n",
+         "Reply-to: Support Team\n\t<support@example.test>,\n backup@example.test\n"},
+        {"Subject: middle\nREPLY-TO:upper@example.test\nFrom: Alice <a@example.test>\n\nBody\n",
+         "REPLY-TO:upper@example.test\n"},
+        {"From: Alice <a@example.test>\nSubject: header only\nrEpLy-To:\n <last@example.test>\n",
+         "rEpLy-To:\n <last@example.test>\n"},
+        /* A suffix, continuation or body line is not a Reply-To field. */
+        {"From: Alice <a@example.test>\nX-Reply-To: unrelated@example.test\n"
+         "Subject: folded\n Reply-To: continuation@example.test\n\nReply-to: body@example.test\n",
+         "Reply-To: Alice <a@example.test>\n"}
+    };
+    struct smtp_state state = {
+        .szFrom = "sender@example.test", .szTo = "recipient@example.test",
+        .szRemoteIp = "127.0.0.1", .szUser = "recipient", .szHost = "example.test"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char output[4096];
+        write_fixture("example.test/recipient", "");
+        state.szMessage = cases[i].message;
+        assert(deliver_message(&state) == 0);
+        read_fixture("example.test/recipient", output, sizeof(output));
+        const char *boundary = strstr(output, "\n\n");
+        assert(boundary && strstr(output, "\nX-Originally-From: Alice <a@example.test>\n"));
+        unsigned count = 0;
+        for (const char *line = output; line < boundary; line = strchr(line, '\n') + 1) {
+            if (strncasecmp(line, "Reply-To:", sizeof("Reply-To:") - 1) == 0) {
+                assert(!strncmp(line, cases[i].expected, strlen(cases[i].expected)));
+                count++;
+            }
+        }
+        assert(count == 1);
+    }
+}
+
 int main(void)
 {
     char directory[] = "/tmp/dummymail-smtp-XXXXXX";
@@ -155,6 +199,7 @@ int main(void)
     write_fixture("example.test/recipient", "");
     check_transactions();
     check_delivery();
+    check_reply_to();
     assert(unlink("example.test/recipient") == 0);
     assert(rmdir("example.test") == 0);
     assert(chdir("/") == 0);
